@@ -317,14 +317,14 @@ public class MainActivity extends Activity {
             FLog.a("lifecycle", getWindowId(), " wmclass:" + wmClass + " netName:" +  netName);
             this.title  = TextUtils.isEmpty(netName) ? (TextUtils.isEmpty(wmClass) ? APP_TITLE_PREFIX: APP_TITLE_PREFIX + ": "+ wmClass) : APP_TITLE_PREFIX + ": "+ netName;
             if(mProperty.getIcon() != null && !isHiddenFromDock()) {
-                ActivityManager.TaskDescription description = new ActivityManager.TaskDescription(title, mProperty.getIcon(), 0);
+                ActivityManager.TaskDescription description = new ActivityManager.TaskDescription("FDE::TITLE::"+ title, mProperty.getIcon(), 0);
                 MainActivity.this.setTaskDescription(description);
             }
             if(FLog.SHOW_DEBUG_TITLE) {
                 String windowid = Long.toHexString(getWindowId());
-                setTitle(title + " id:0x" + windowid);
+                setTitle("FDE::TITLE::" + title + " id:0x" + windowid);
             } else {
-                setTitle(title);
+                setTitle("FDE::TITLE::" + title);
             }
             FLog.a("lifecycle",getWindowId(), title);
             if (mAttribute != null) {
@@ -379,7 +379,7 @@ public class MainActivity extends Activity {
         if (TextUtils.isEmpty(label)) {
             label = "X11 Window";
         }
-        setTaskDescription(new ActivityManager.TaskDescription(label));
+        setTaskDescription(new ActivityManager.TaskDescription("FDE::TITLE::"+ label));
         FLog.a(TAG, "applyInitialTaskDescription: " + label);
     }
 
@@ -981,10 +981,10 @@ public class MainActivity extends Activity {
                     ? (TextUtils.isEmpty(wmClass) ? APP_TITLE_PREFIX : APP_TITLE_PREFIX + ": " + wmClass)
                     : APP_TITLE_PREFIX + ": " + netName;
             if (prop.getIcon() != null && !isHiddenFromDock()) {
-                ActivityManager.TaskDescription description = new ActivityManager.TaskDescription(title, prop.getIcon(), 0);
+                ActivityManager.TaskDescription description = new ActivityManager.TaskDescription("FDE::TITLE::"+ title, prop.getIcon(), 0);
                 setTaskDescription(description);
             }
-            setTitle(title);
+            setTitle("FDE::TITLE::"+ title);
         }
         if (attr != null) {
             mWindowRect.set(attr.getRect());
@@ -1698,7 +1698,7 @@ public class MainActivity extends Activity {
                 if(mAttribute !=  null && (windowId == mAttribute.getXID() || windowId == mAttribute.getWindow())
                         && !isHiddenFromDock()){
                     Bitmap windowIcon = intent.getParcelableExtra("window_icon");
-                    ActivityManager.TaskDescription description = new ActivityManager.TaskDescription(title , windowIcon, 0);
+                    ActivityManager.TaskDescription description = new ActivityManager.TaskDescription("FDE::TITLE::"+ title , windowIcon, 0);
                     MainActivity.this.setTaskDescription(description);
 
                 }
