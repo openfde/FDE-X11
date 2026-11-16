@@ -432,133 +432,170 @@ public class XWindowService extends Service {
         android.os.Process.killProcess(android.os.Process.myPid());
     }
 
+    /**
+     * 事件入口：只做参数校验、分发、以及"窗口数量变了就通知"这一件收尾工作。
+     *
+     * <p>以前这里是一个 200 行的 switch，每个 case 里塞满启动/销毁/浮层/几何逻辑，
+     * 改一类事件得在十几个 case 之间来回滚动，而且 case 之间很容易互相复制粘贴。
+     * 现在一类事件一个 handleXxx()，switch 只负责分发；分支里的 {@code break} 换成
+     * {@code return}（语义相同：不再处理后续分支）。
+     */
     @Subscribe(threadMode = ThreadMode.MAIN, priority = 1)
     public void onReceiveMsg(EventMessage message) {
         if (message == null || message.getWindowAttribute() == null) {
             Log.e(TAG, "onReceiveMsg: invalid message " + message);
             return;
         }
-        FLog.k(TAG, message.getWindowAttribute().getXID(), "message:" + message);
-        int windowSize = runningMainWindow.size();
-//        FLog.s(TAG, "before: size:" + windowSize);
+        final WindowAttribute attr = message.getWindowAttribute();
+        FLog.k(TAG, attr.getXID(), "message:" + message);
+        final int windowSize = runningMainWindow.size();
         switch (message.getType()) {
             case X_START_ACTIVITY_MAIN_WINDOW:
-                if (message.getWindowAttribute().getProperty() != null
-                        && message.getWindowAttribute().getProperty().getSupportMotif() > 0) {
-                    startActLikeWindow(message.getWindowAttribute(), MainActivity.MainActivity11.class);
-                } else {
-                    startActLikeWindowWithDecorHeight(message.getWindowAttribute(), MainActivity.MainActivity1.class, DECOR_CAPTION_HEIGHT);
-                }
-                sendBroadcastFocusableIfNeed(message.getWindowAttribute(), false);
+                handleStartActivityMainWindow(attr);
                 break;
             case X_START_ACTIVITY_WINDOW:
-                startActLikeWindow(message.getWindowAttribute(), MainActivity.MainActivity11.class);
-                sendBroadcastFocusableIfNeed(message.getWindowAttribute(), false);
+                handleStartActivityWindow(attr);
                 break;
             case X_UNMAP_WINDOW:
-                if (mFloatTrays.get(message.getWindowAttribute().getXID()) != null) {
-                    stopFloatTrayAndTip(message.getWindowAttribute(), TYPE_TRAY);
-                } else if (mFloatTips.get(message.getWindowAttribute().getXID()) != null) {
-                    stopFloatTrayAndTip(message.getWindowAttribute(), TYPE_TIP);
-                } else {
-//                    sendBroadcastHide(message.getWindowAttribute());
-                    WindowAttribute unmap = WindowManager.existTaskMap.get(message.getWindowAttribute().getXID());
-                    FLog.s(TAG, "onReceiveMsg: unmapId:" + unmap);
-                    if (unmap != null && unmap.getTaskId() != 0) {
-                        am.moveTaskToBack(true, unmap.getTaskId());
-                    }
-                }
+                handleUnmapWindow(attr);
                 break;
-            case X_MAP_ACTIVITY: {
-//                WindowAttribute mapAttr = WindowManager.taskIdMap.get( message.getWindowAttribute().getXID());
-//                FLog.s(TAG, "X_MAP_ACTIVITY: map:" + mapAttr);
-//                if(mapAttr != null && mapAttr.getTaskId() != 0){
-//                    am.moveTaskToFront(mapAttr.getTaskId(), MOVE_TASK_NO_USER_ACTION);
-//                }
-                sendBroadcastMapWindow(message.getWindowAttribute());
-            }
-            break;
-            case X_DESTROY_ACTIVITY: {
-                WindowAttribute destroyAttr = message.getWindowAttribute();
-//                Log.d(TAG, "onReceiveMsg() called with: destroyAttr = [" + destroyAttr + "]");
-                // 内嵌 widget（画在父窗口 Surface 里的菜单/工具条）没有独立宿主：
-                // native 已经把它从父窗口里摘掉了，这里不能再走 stopWindow——
-                // 否则 closeOrDestroyWindow 带的 taskTo 会把父窗口的宿主一起收掉
-                // （WPS 的登录框就是这样被子工具条"连坐"销毁的）。
-                if (!isHostedWindow(destroyAttr.getXID())) {
-                    FLog.s(TAG, destroyAttr.getXID(), "skip destroy for non-hosted window");
-                    break;
-                }
-                // Activity 还没连上来就收到销毁：广播会丢在启动窗口期，等它注册回调时再收尾，
-                // 否则那个宿主会一直留在屏幕上，变成一个空壳窗口（kylin-os-manager 的
-                // 那批 716x36 临时窗就是这样留下 4 个幽灵 Activity 的）。
-                if (!activityCallbackMap.containsKey(destroyAttr.getXID())) {
-                    shouldDestroyMap.put(destroyAttr.getXID(), destroyAttr);
-                }
-                if (mFloatTrays.get(destroyAttr.getXID()) != null) {
-                    stopFloatTrayAndTip(destroyAttr, TYPE_TRAY);
-                } else if (mFloatTips.get(destroyAttr.getXID()) != null) {
-                    stopFloatTrayAndTip(destroyAttr, TYPE_TIP);
-                } else if (message.getProperty() != null && message.getProperty().getSupportDeleteWindow() != 0) {
-                    destroyActivitySafety(DESTROY_ACTIVITY_RETRY, destroyAttr);
-                } else {
-                    stopWindow(destroyAttr);
-                }
-                shouldWindowManagerFinishActivity(destroyAttr);
-                sendBroadcastFocusableIfNeed(destroyAttr, true);
-            }
-            break;
-            case X_CONFIGURE_WINDOW: {
-                sendBroadcastConfigureWindow(message.getWindowAttribute());
-                WindowAttribute attr = message.getWindowAttribute();
-                shouldResizeActivity(attr);
-            }
-            break;
-            case X_RESIZE_TASK: {
-                WindowAttribute attr = message.getWindowAttribute();
-                shouldMoveActivity(attr);
-            }
-            break;
+            case X_MAP_ACTIVITY:
+                handleMapActivity(attr);
+                break;
+            case X_DESTROY_ACTIVITY:
+                handleDestroyActivity(attr, message.getProperty());
+                break;
+            case X_CONFIGURE_WINDOW:
+                handleConfigureWindow(attr);
+                break;
+            case X_RESIZE_TASK:
+                handleResizeTask(attr);
+                break;
             case X_CONFIGURE_WIDGET:
-                sendBroadcastConfigureWidget(message.getWindowAttribute());
+                sendBroadcastConfigureWidget(attr);
                 break;
             case X_UPDATE_WINDOW_ATTRIBUTE:
-                handleWindowAttributeUpdate(message.getWindowAttribute(), message.getProperty());
+                handleWindowAttributeUpdate(attr, message.getProperty());
                 break;
             case X_START_VIEW:
-                if (message.getProperty() != null && message.getProperty().getType() == _WM_WINDOW_TYPE_SYSTIP) {
-                    updateSystrayAndTip(message.getWindowAttribute(), TYPE_TIP);
-                } else {
-                    sendBroadcastAboutView(message.getWindowAttribute(), message.getProperty(), X_START_VIEW);
-                }
-//   TODO for test             startActLikeWindowWithDecorHeight(message.getWindowAttribute(), MainActivity.MainActivity1.class, 42f);
+                handleStartView(attr, message.getProperty());
                 break;
             case X_DISMISS_WINDOW:
-                if (!isHostedWindow(message.getWindowAttribute().getXID())) {
-                    // 同上：内嵌 widget 的 dismiss 不该外溢到父窗口
-                    FLog.s(TAG, message.getWindowAttribute().getXID(),
-                            "skip dismiss for non-hosted window");
-                    break;
-                }
-                if (mFloatTrays.get(message.getWindowAttribute().getXID()) != null) {
-                    stopFloatTrayAndTip(message.getWindowAttribute(), TYPE_TRAY);
-                } else if (mFloatTips.get(message.getWindowAttribute().getXID()) != null) {
-                    stopFloatTrayAndTip(message.getWindowAttribute(), TYPE_TIP);
-                } else {
-                    sendBroadcastAboutView(message.getWindowAttribute(), message.getProperty(), X_DISMISS_WINDOW);
-                }
+                handleDismissWindow(attr, message.getProperty());
                 break;
             case X_START_SYSTRAY:
-//                sendBroadcastSystray(message.getWindowAttribute(),message.getProperty(), X_START_SYSTRAY);
-                updateSystrayAndTip(message.getWindowAttribute(), TYPE_TRAY);
+                updateSystrayAndTip(attr, TYPE_TRAY);
                 break;
             default:
                 break;
         }
-        int size = runningMainWindow.size();
-//        FLog.s(TAG, "after: size:" + size);
+        final int size = runningMainWindow.size();
         if (windowSize != size) {
             sendBroadcastSize(size);
+        }
+    }
+
+    /** 主窗口：有无服务端装饰（support_motif）决定用带标题栏的宿主还是无装饰宿主。 */
+    private void handleStartActivityMainWindow(WindowAttribute attr) {
+        Property property = attr.getProperty();
+        if (property != null && property.getSupportMotif() > 0) {
+            startActLikeWindow(attr, MainActivity.MainActivity11.class);
+        } else {
+            startActLikeWindowWithDecorHeight(attr, MainActivity.MainActivity1.class, DECOR_CAPTION_HEIGHT);
+        }
+        sendBroadcastFocusableIfNeed(attr, false);
+    }
+
+    private void handleStartActivityWindow(WindowAttribute attr) {
+        startActLikeWindow(attr, MainActivity.MainActivity11.class);
+        sendBroadcastFocusableIfNeed(attr, false);
+    }
+
+    /**
+     * 先把挂在同一个 XID 上的浮层宿主收掉（托盘浮层 / 提示浮层）。
+     *
+     * <p>unmap、destroy、dismiss 三个事件原本各自抄了一遍同样的
+     * {@code mFloatTrays} / {@code mFloatTips} 判断 + {@code stopFloatTrayAndTip} 调用，
+     * 顺序也必须一致（先 tray 后 tip）。集中到这里，改一处就够。
+     *
+     * @return true 表示这个窗口是浮层、已经收掉，调用方不要再当 Activity 处理
+     */
+    private boolean stopFloatHostIfAny(WindowAttribute attr) {
+        if (mFloatTrays.get(attr.getXID()) != null) {
+            stopFloatTrayAndTip(attr, TYPE_TRAY);
+            return true;
+        }
+        if (mFloatTips.get(attr.getXID()) != null) {
+            stopFloatTrayAndTip(attr, TYPE_TIP);
+            return true;
+        }
+        return false;
+    }
+
+    /** 窗口 unmap：浮层先收掉；否则把宿主任务退到后台。 */
+    private void handleUnmapWindow(WindowAttribute attr) {
+        if (stopFloatHostIfAny(attr)) {
+            return;
+        }
+        WindowAttribute unmap = WindowManager.existTaskMap.get(attr.getXID());
+        FLog.s(TAG, "onReceiveMsg: unmapId:" + unmap);
+        if (unmap != null && unmap.getTaskId() != 0) {
+            am.moveTaskToBack(true, unmap.getTaskId());
+        }
+    }
+
+    private void handleMapActivity(WindowAttribute attr) {
+        sendBroadcastMapWindow(attr);
+    }
+
+    /**
+     * 窗口销毁：内嵌 widget 没有独立宿主，不能走 stopWindow（否则 taskTo 会把父窗口
+     * 的宿主一起收掉）；Activity 还没注册回调时先记下来，等它连上来再收尾。
+     */
+    private void handleDestroyActivity(WindowAttribute destroyAttr, Property property) {
+        if (!isHostedWindow(destroyAttr.getXID())) {
+            FLog.s(TAG, destroyAttr.getXID(), "skip destroy for non-hosted window");
+            return;
+        }
+        if (!activityCallbackMap.containsKey(destroyAttr.getXID())) {
+            shouldDestroyMap.put(destroyAttr.getXID(), destroyAttr);
+        }
+        if (!stopFloatHostIfAny(destroyAttr)) {
+            if (property != null && property.getSupportDeleteWindow() != 0) {
+                destroyActivitySafety(DESTROY_ACTIVITY_RETRY, destroyAttr);
+            } else {
+                stopWindow(destroyAttr);
+            }
+        }
+        shouldWindowManagerFinishActivity(destroyAttr);
+        sendBroadcastFocusableIfNeed(destroyAttr, true);
+    }
+
+    private void handleConfigureWindow(WindowAttribute attr) {
+        sendBroadcastConfigureWindow(attr);
+        shouldResizeActivity(attr);
+    }
+
+    private void handleResizeTask(WindowAttribute attr) {
+        shouldMoveActivity(attr);
+    }
+
+    /** 普通 View（非宿主窗口）：SYSTIP 走浮层，其余交给插件的 View 宿主。 */
+    private void handleStartView(WindowAttribute attr, Property property) {
+        if (property != null && property.getType() == _WM_WINDOW_TYPE_SYSTIP) {
+            updateSystrayAndTip(attr, TYPE_TIP);
+        } else {
+            sendBroadcastAboutView(attr, property, X_START_VIEW);
+        }
+    }
+
+    private void handleDismissWindow(WindowAttribute attr, Property property) {
+        if (!isHostedWindow(attr.getXID())) {
+            FLog.s(TAG, attr.getXID(), "skip dismiss for non-hosted window");
+            return;
+        }
+        if (!stopFloatHostIfAny(attr)) {
+            sendBroadcastAboutView(attr, property, X_DISMISS_WINDOW);
         }
     }
 
@@ -869,23 +906,16 @@ public class XWindowService extends Service {
     private void sendBroadcastMapWindow(WindowAttribute attr) {
         handler.postDelayed(() -> {
             FLog.s(TAG, "sendBroadcastMapWindow: attr:" + attr + "");
-            String targetPackage = getPackageName();
-            Intent intent = new Intent(SHOW_WINDOW_FROM_X);
-            intent.setPackage(targetPackage);
-            intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
-            sendBroadcastAsUser(intent, UserHandle.ALL);
+            sendBroadcastAsUser(windowEventIntent(SHOW_WINDOW_FROM_X, getPackageName(), attr, null),
+                    UserHandle.ALL);
         }, 1000);
 
     }
 
     private void sendBroadcastHide(WindowAttribute attr) {
         FLog.s(TAG, "sendBroadcastHide: attr:" + attr + "");
-        String targetPackage = getPackageName();
-        Intent intent = new Intent(HIDE_WINDOW_FROM_X);
-        intent.setPackage(targetPackage);
-        intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
-//        sendStickyBroadcast(intent);
-        sendBroadcastAsUser(intent, UserHandle.ALL);
+        sendBroadcastAsUser(windowEventIntent(HIDE_WINDOW_FROM_X, getPackageName(), attr, null),
+                UserHandle.ALL);
     }
 
     private void sendBroadcastSize(int size) {
@@ -898,19 +928,7 @@ public class XWindowService extends Service {
     }
 
     private void sendBroadcastConfigureWidget(WindowAttribute attr) {
-//        if(outOfScreen(attr)){
-//            insetsIntoScreen(attr);
-//            if(fusionWindowManager != null){
-//                fusionWindowManager.configureWindow(attr.getXID(), (int) attr.getOffsetX(), (int) attr.getOffsetY(),
-//                        (int) attr.getWidth(), (int) attr.getHeight());
-//            }
-//            return;
-//        }
-        String targetPackage = getPackageName();
-        Intent intent = new Intent(CONFIGURE_WIDGET_FROM_X);
-        intent.setPackage(targetPackage);
-        intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
-        sendBroadcast(intent);
+        sendBroadcast(windowEventIntent(CONFIGURE_WIDGET_FROM_X, getPackageName(), attr, null));
     }
 
     private void insetsIntoScreenWithHeight(WindowAttribute attr, int decorHeight, boolean withNavi) {
@@ -960,20 +978,40 @@ public class XWindowService extends Service {
         return x < 0 || y < 0 || x + w > mWidth || y + h > mHeight;
     }
 
+    /**
+     * 构造一条"窗口事件"广播。
+     *
+     * <p>下面这一组 sendBroadcastXxx() 原来每个都手写 new Intent + setPackage +
+     * putExtra(ACTION_X_WINDOW_ATTRIBUTE / _PROPERTY)，键名散在六七个方法里，
+     * 漏一个 putExtra 接收方就静默拿不到数据。统一从这里出。
+     */
+    private Intent windowEventIntent(String action, String targetPackage,
+                                     WindowAttribute attr, Property property) {
+        Intent intent = new Intent(action);
+        if (targetPackage != null) {
+            intent.setPackage(targetPackage);
+        }
+        if (attr != null) {
+            intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
+        }
+        if (property != null) {
+            intent.putExtra(ACTION_X_WINDOW_PROPERTY, property);
+        }
+        return intent;
+    }
+
     private void sendBroadcastAboutView(WindowAttribute attr, Property property, EventType type) {
         FLog.s(TAG, attr.getXID(), "sendBroadcastAboutView: attr:" + attr + ", type:" + type +
                 ", property:" + property);
-        String targetPackage = getPackageName();
-        Intent intent = new Intent();
-        if (Objects.requireNonNull(type) == X_START_VIEW) {
-            intent.setAction(START_VIEW_FROM_X);
-        } else if (Objects.requireNonNull(type) == X_DISMISS_WINDOW) {
-            intent.setAction(STOP_VIEW_FROM_X);
+        final String action;
+        if (type == X_START_VIEW) {
+            action = START_VIEW_FROM_X;
+        } else if (type == X_DISMISS_WINDOW) {
+            action = STOP_VIEW_FROM_X;
+        } else {
+            return;
         }
-        intent.setPackage(targetPackage);
-        intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
-        intent.putExtra(ACTION_X_WINDOW_PROPERTY, property);
-        sendBroadcast(intent);
+        sendBroadcast(windowEventIntent(action, getPackageName(), attr, property));
     }
 
     /**
@@ -999,11 +1037,7 @@ public class XWindowService extends Service {
                 }
             }
             statConfigureBroadcasts++;
-            String targetPackage = getPackageName();
-            Intent intent = new Intent(CONFIGURE_ACTIVITY_FROM_X);
-            intent.setPackage(targetPackage);
-            intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
-            sendBroadcast(intent);
+            sendBroadcast(windowEventIntent(CONFIGURE_ACTIVITY_FROM_X, getPackageName(), attr, null));
         }, DESTROY_ACTIVITY_DELAY);
     }
 

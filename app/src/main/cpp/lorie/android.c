@@ -534,15 +534,45 @@ static bool window_is_menu_type(const char *name) {
                     || STRING_EQUAL(name, "_NET_WM_WINDOW_TYPE_DND"));
 }
 
-static bool window_hints_input_false(WindowPtr pWin) {
-    PropertyPtr pHints = NULL;
-    if (property_lookup_string(&pHints, pWin, "WM_HINTS") && pHints && pHints->data
-        && pHints->format == 32 && pHints->size >= 2) {
-        CARD32 *v = (CARD32 *) pHints->data;
-        // ICCCM WM_HINTS：flags 第 0 位是 InputHint，第 1 个字是 input
-        return (v[0] & (1u << 0)) && v[1] == 0;
+/* 取一个 32 位属性并校验格式/长度。
+ *
+ * 原来每个小判定函数都自己写一遍 "property_lookup_string + !p || !p->data ||
+ * p->format != 32 || p->size < n" 这段样板，改一个条件要改四五处；这里收成一个入口。
+ * 返回 NULL 表示"属性不存在或不是能安全按 CARD32 读的格式"，调用方直接当 false 处理。 */
+static PropertyPtr window_prop32(WindowPtr pWin, char *name, int min_items) {
+    PropertyPtr p = NULL;
+    if (!pWin || !property_lookup_string(&p, pWin, name) || !p || !p->data
+        || p->format != 32 || p->size < min_items) {
+        return NULL;
+    }
+    return p;
+}
+
+/* _NET_WM_WINDOW_TYPE / _NET_WM_STATE 这类 atom 列表里有没有某个名字。
+ * 按名字比对，不按 atom id —— id 是服务器 intern 顺序，不是语义。 */
+static bool window_atom_list_has(WindowPtr pWin, char *prop_name, const char *atom_name) {
+    PropertyPtr p = window_prop32(pWin, prop_name, 1);
+    if (!p || !atom_name) {
+        return false;
+    }
+    ATOM *atoms = (ATOM *) p->data;
+    for (int i = 0; i < p->size; i++) {
+        const char *name = NameForAtom(atoms[i]);
+        if (name && STRING_EQUAL(name, atom_name)) {
+            return true;
+        }
     }
     return false;
+}
+
+static bool window_hints_input_false(WindowPtr pWin) {
+    PropertyPtr p = window_prop32(pWin, "WM_HINTS", 2);
+    if (!p) {
+        return false;
+    }
+    // ICCCM WM_HINTS：flags 第 0 位是 InputHint，第 1 个字是 input
+    CARD32 *v = (CARD32 *) p->data;
+    return (v[0] & (1u << 0)) && v[1] == 0;
 }
 
 /* WM_HINTS 里是否**显式**声明了 input=true。
@@ -551,31 +581,26 @@ static bool window_hints_input_false(WindowPtr pWin) {
  * 都写 input=1。只看"input 为真"会把所有工具面板都判成需要键盘的独立窗口。
  * 只有真的写了 InputHint 且值为 1，才算客户端明确要求键盘。 */
 static bool window_hints_input_explicit_true(WindowPtr pWin) {
-    PropertyPtr pHints = NULL;
-    if (property_lookup_string(&pHints, pWin, "WM_HINTS") && pHints && pHints->data
-        && pHints->format == 32 && pHints->size >= 2) {
-        CARD32 *v = (CARD32 *) pHints->data;
-        return (v[0] & (1u << 0)) && v[1] != 0;
+    PropertyPtr p = window_prop32(pWin, "WM_HINTS", 2);
+    if (!p) {
+        return false;
     }
-    return false;
+    CARD32 *v = (CARD32 *) p->data;
+    return (v[0] & (1u << 0)) && v[1] != 0;
 }
 
 /* 这个窗口有没有 WM_TRANSIENT_FOR：有就说明它是挂在父窗口上的附属窗口
  * （工具面板、菜单、对话框），不是独立任务。 */
 static bool window_has_transient(WindowPtr pWin) {
-    PropertyPtr p = NULL;
-    if (property_lookup_string(&p, pWin, WINDWO_TRANSIENT_FOR) && p && p->data
-        && p->format == 32 && p->size >= 1) {
-        return ((Window *) p->data)[0] != None;
-    }
-    return false;
+    PropertyPtr p = window_prop32(pWin, WINDWO_TRANSIENT_FOR, 1);
+    return p && ((Window *) p->data)[0] != None;
 }
 
 static bool window_is_popup_like(WindowPtr pWin) {
     bool kdeOverride = false;
     bool utility = false;
-    bool skipTaskbar = false;
-    bool inputFalse = window_hints_input_false(pWin);
+    const bool inputFalse = window_hints_input_false(pWin);
+    const bool hasTransient = window_has_transient(pWin);
 
     PropertyPtr pType;
     if (property_lookup_string(&pType, pWin, WINDOW_TYPE) && pType && pType->data) {
@@ -592,17 +617,7 @@ static bool window_is_popup_like(WindowPtr pWin) {
             }
         }
     }
-    PropertyPtr pState;
-    if (property_lookup_string(&pState, pWin, "_NET_WM_STATE") && pState && pState->data) {
-        ATOM *atoms = (ATOM *) pState->data;
-        for (int i = 0; i < pState->size; i++) {
-            const char *name = NameForAtom(atoms[i]);
-            if (name && STRING_EQUAL(name, "_NET_WM_STATE_SKIP_TASKBAR")) {
-                skipTaskbar = true;
-                break;
-            }
-        }
-    }
+    const bool skipTaskbar = window_atom_list_has(pWin, "_NET_WM_STATE", "_NET_WM_STATE_SKIP_TASKBAR");
 
     // 小尺寸浮动工具条（WPS 的 102x40 黑条）：UTILITY + (KDE override 或 SKIP_TASKBAR)
     // + 小尺寸。即使 input=1 也按浮层处理——它只吃鼠标，做成独立窗口反而多一个任务窗口。
@@ -621,17 +636,15 @@ static bool window_is_popup_like(WindowPtr pWin) {
      * 以前要求尺寸 <= 320x120，320x416 的面板正好被挡在外面，结果建了个独立 Activity：
      * 闪一下就走、坐标也对不上。 */
     if (utility && skipTaskbar
-        && (window_has_transient(pWin) || !window_hints_input_explicit_true(pWin))) {
-        logd("popup_like hit window:%lx transient:%d", pWin->drawable.id,
-             window_has_transient(pWin));
+        && (hasTransient || !window_hints_input_explicit_true(pWin))) {
+        logd("popup_like hit window:%lx transient:%d", pWin->drawable.id, hasTransient);
         return true;
     }
     // 诊断：重定向那一刻这些因子各是什么值。属性通常在 CreateNotify 之后才设，
     // 如果这里 skipTaskbar/transient 都是 0、而事后的 xprop 能看到，就说明
     // "属性还没就绪就判了宿主"，需要等属性到了再重判一次。
     logd("popup_like miss window:%lx utility:%d skipTaskbar:%d kde:%d transient:%d inputFalse:%d",
-         pWin->drawable.id, utility, skipTaskbar, kdeOverride,
-         window_has_transient(pWin), inputFalse);
+         pWin->drawable.id, utility, skipTaskbar, kdeOverride, hasTransient, inputFalse);
     // KDE override + SKIP_TASKBAR：不参与任务管理的弹层（WPS 的下拉面板）。
     // 不看 input —— 这类面板 input 常常是 TRUE，但做成独立窗口交互就变味了。
     if (kdeOverride && skipTaskbar) {
@@ -640,9 +653,6 @@ static bool window_is_popup_like(WindowPtr pWin) {
     // 要键盘的窗口不能走浮层：浮层宿主是 FLAG_NOT_FOCUSABLE，
     // WPS 的"账号登录"就是 UTILITY + KDE override + input=true，
     // 按老判据会被塞进浮层，结果登录框能看不能打字。
-    if (!kdeOverride || !inputFalse) {
-        return false;
-    }
     return false;
 }
 
@@ -977,68 +987,76 @@ WindAttribute *android_create_attr(WindowPtr pWin, WindowPtr pPropWin) {
     return windAttribute;
 }
 
-// 仅读取与 Android 窗口宿主类型/装饰相关的属性；
-// 不复用 property_get 以避免反复转换 icon 造成 jobject global ref 泄漏
-static void property_get_type_info(WindowPtr pWin, WindProperty *prop) {
-    memset(prop, 0, sizeof(WindProperty));
-    prop->window = pWin->drawable.id;
+/* 属性解析的唯一实现。
+ *
+ * 以前有两份 90 行的近似拷贝：
+ *   property_get()            —— 全量（类型/transient/leader/名字/icon/protocols/pid/motif）
+ *   property_get_type_info()  —— 只取类型相关的几个字段，注释说"避免反复转换 icon 造成
+ *                                jobject global ref 泄漏"
+ * 两份的 atom 分派逻辑逐字相同，只有"要不要多读 leader/icon/pid"的差别。以后加一个属性
+ * 要改两处，漏一处就会变成"某些路径拿不到这个字段"。现在用 full 参数区分。
+ *
+ * 约定：本函数**不清空** prop（保持 property_get 原来的语义：调用方负责清零，
+ * 属性缺失时保留调用方的默认值）。 */
+static void property_get_impl(WindowPtr pWin, WindProperty *prop, bool full) {
     bool overrideRedirect = pWin->overrideRedirect;
-    PropertyPtr pProper = (pWin->optional) ? pWin->optional->userProps : NULL;
-    while (pProper) {
+    prop->window = pWin->drawable.id;
+
+    for (PropertyPtr pProper = pWin->optional->userProps; pProper; pProper = pProper->next) {
         ATOM name = pProper->propertyName;
         unsigned char *propData = pProper->data;
         if (STRING_EQUAL(NameForAtom(name), WINDOW_TYPE)) {
             Atom *atoms = (Atom *) propData;
             for (int i = 0; i < pProper->size; i++) {
+                const char *type = NameForAtom(atoms[i]);
+                // WM 写的托盘条哨兵值（1000），不是真的 intern 出来的 atom
                 if (atoms[i] == _WM_WINDOW_TYPE_SYSTRAY) {
                     prop->window_type = _WM_WINDOW_TYPE_SYSTRAY;
                     break;
                 }
-                if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_NORMAL)) {
+                if (STRING_EQUAL(type, WINDOW_TYPE_NORMAL)) {
                     prop->window_type = _NET_WM_WINDOW_TYPE_NORMAL;
                     if (!overrideRedirect) {
                         break;
-                    } else {
-                        prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
                     }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), "_NET_WM_WINDOW_TYPE_SPLASH")) {
+                    prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
+                } else if (STRING_EQUAL(type, "_NET_WM_WINDOW_TYPE_SPLASH")) {
                     // 启动画面：不能落回 NORMAL，否则会被当成普通窗口套上标题栏
                     prop->window_type = _NET_WM_WINDOW_TYPE_SPLASH;
                     if (!overrideRedirect) {
                         break;
                     }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")) {
+                } else if (STRING_EQUAL(type, "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")) {
                     // KDE override = "别装饰我、别进任务栏"；support_motif 在老 Java 侧
                     // 就表示"无装饰"，直接置 1，避免 splash/登录框被套上标题栏
                     prop->support_motif = 1;
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_DIALOG)) {
+                } else if (STRING_EQUAL(type, WINDOW_TYPE_DIALOG)) {
                     prop->window_type = _NET_WM_WINDOW_TYPE_DIALOG;
                     if (!overrideRedirect) {
                         break;
-                    } else {
-                        prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
                     }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_UTILITY)) {
+                    prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
+                } else if (STRING_EQUAL(type, WINDOW_TYPE_UTILITY)) {
                     prop->window_type = _NET_WM_WINDOW_TYPE_UTILITY;
                     if (overrideRedirect) {
                         break;
                     }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_POPUP)) {
+                } else if (STRING_EQUAL(type, WINDOW_TYPE_POPUP)) {
                     prop->window_type = _NET_WM_WINDOW_TYPE_POPUP_MENU;
                     if (overrideRedirect) {
                         break;
                     }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_MENU)) {
+                } else if (STRING_EQUAL(type, WINDOW_TYPE_MENU)) {
                     prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
                     if (overrideRedirect) {
                         break;
                     }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_TOOLTIP)) {
+                } else if (STRING_EQUAL(type, WINDOW_TYPE_TOOLTIP)) {
                     prop->window_type = _NET_WM_WINDOW_TYPE_TOOLTIP;
                     if (overrideRedirect) {
                         break;
                     }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_COMBO)) {
+                } else if (STRING_EQUAL(type, WINDOW_TYPE_COMBO)) {
                     prop->window_type = _NET_WM_WINDOW_TYPE_COMBO;
                     if (overrideRedirect) {
                         break;
@@ -1049,12 +1067,20 @@ static void property_get_type_info(WindowPtr pWin, WindProperty *prop) {
             }
         } else if (STRING_EQUAL(NameForAtom(name), WINDWO_TRANSIENT_FOR)) {
             prop->transient = ((Window *) propData)[0];
+        } else if (full && STRING_EQUAL(NameForAtom(name), WINDOW_CLIENT_LEADER)) {
+            prop->leader = ((Window *) propData)[0];
         } else if (STRING_EQUAL(NameForAtom(name), NET_WINDOW_NAME)) {
             prop->net_wm_name = property_copy_data((char *) propData, pProper->size);
         } else if (STRING_EQUAL(NameForAtom(name), WINDOW_CLASS)) {
             prop->wm_class = property_copy_data((char *) propData, pProper->size);
         } else if (STRING_EQUAL(NameForAtom(name), WINDOW_NAME)) {
             prop->wm_name = property_copy_data((char *) propData, pProper->size);
+        } else if (full && STRING_EQUAL(NameForAtom(name), WINDOW_ICON)) {
+            int *icon_data = (int *) propData;
+            int width = *icon_data;
+            int height = *(icon_data + 1);
+            int *imageData = (int *) (icon_data + 2);
+            prop->icon = property_icon_convert_bitmap(imageData, width, height);
         } else if (STRING_EQUAL(NameForAtom(name), WINDOW_PROTOCOLS)) {
             Atom *atoms = (Atom *) propData;
             for (int i = 0; i < pProper->size; i++) {
@@ -1062,12 +1088,21 @@ static void property_get_type_info(WindowPtr pWin, WindProperty *prop) {
                     prop->support_wm_delete = TRUE;
                 }
             }
+        } else if (full && STRING_EQUAL(NameForAtom(name), WINDOW_X11_PID)) {
+            // 注意：历史上只读了第一个字节（属性是 32 位），行为保持原样，别顺手"修"
+            prop->pid = *propData;
         } else if (STRING_EQUAL(NameForAtom(name), WINDOW_MOTIF_WM_HINTS)) {
             prop->support_motif = property_get_motif_hints(name, (uint32_t *) pProper->data,
                                                            pProper->size, pProper->format);
         }
-        pProper = pProper->next;
     }
+}
+
+// 仅读取与 Android 窗口宿主类型/装饰相关的属性；
+// 不读 icon（避免反复转换 icon 造成 jobject global ref 泄漏）
+static void property_get_type_info(WindowPtr pWin, WindProperty *prop) {
+    memset(prop, 0, sizeof(WindProperty));
+    property_get_impl(pWin, prop, false);
 }
 
 // X 窗口的类型/装饰/transient 属性变化时，把新的属性同步给 Java 侧已有宿主
@@ -1298,49 +1333,68 @@ void android_redirect_widget(WindowPtr pWin, WindProperty prop, Window window) {
     }
 }
 
+/* 把一次窗口创建/更新交给 Java 的 Xserver.startOrUpdateWindow()。
+ *
+ * 以前 android_create_view() 和 android_create_or_map_window() 各自写了一遍这段
+ * JNI 胶水（字符串转换、几何取值、22 个参数、局部引用清理），两边只差
+ * aid/xid/index/isActivity/start 几个值。任何一处改动（比如加参数）都要同步改两份，
+ * 漏一处就是"某个入口的窗口行为不一样"这种很难查的 bug，所以收成一个函数。
+ *
+ * 参数沿用 Java 侧语义：
+ *   aid            宿主 id（大多数情况等于窗口 id）
+ *   xid            传给 Java 的 XID
+ *   p/ index       窗口指针 / 序号（给 Java 回推几何用）
+ *   window, start  Java 侧最后两个参数：绑定的窗口号、是否首次创建
+ */
+static void call_start_or_update_window(JNIEnv *env, WindowPtr windowPtr,
+                                        Window aid, Window xid,
+                                        Window transientFor, Window leader, int type,
+                                        Window taskTo, int index,
+                                        const WindProperty *prop,
+                                        bool inbound, bool isActivity,
+                                        Window window, bool start) {
+    jstring wm_name = NULL, net_wm_name = NULL, wm_class = NULL;
+    if (util_is_valid_utf8(prop->net_wm_name)) {
+        net_wm_name = (*env)->NewStringUTF(env, prop->net_wm_name);
+    }
+    if (util_is_valid_utf8(prop->wm_name)) {
+        wm_name = (*env)->NewStringUTF(env, prop->wm_name);
+    }
+    if (util_is_valid_utf8(prop->wm_class)) {
+        wm_class = (*env)->NewStringUTF(env, prop->wm_class);
+    }
+
+    jmethodID method = cache_static_method(env, JavaCmdEntryPointClass, &m_startOrUpdateWindow,
+                                           "startOrUpdateWindow",
+                                           "(JJJILjava/lang/String;Ljava/lang/String;IIIIIJJJIILandroid/graphics/Bitmap;ZIZJZ)V");
+    (*env)->CallStaticVoidMethod(env, JavaCmdEntryPointClass, method,
+                                 (long) aid, (long) transientFor, (long) leader, type,
+                                 wm_class, net_wm_name == NULL ? wm_name : net_wm_name,
+                                 windowPtr->drawable.x, windowPtr->drawable.y,
+                                 windowPtr->drawable.width, windowPtr->drawable.height,
+                                 index,
+                                 (long) windowPtr, (long) xid, (long) taskTo,
+                                 prop->support_wm_delete, prop->support_motif,
+                                 prop->icon ? prop->icon : NULL, inbound, clientNum,
+                                 isActivity, (long) window, start);
+
+    if (wm_name) (*env)->DeleteLocalRef(env, wm_name);
+    if (net_wm_name) (*env)->DeleteLocalRef(env, net_wm_name);
+    if (wm_class) (*env)->DeleteLocalRef(env, wm_class);
+}
+
 void android_create_view(Widget widget, WindProperty aProperty, Window taskTo, bool inbound) {
     logd( "window:%lx wm_name:%s net_wm_name:%s inbound:%d",
         widget.window, aProperty.wm_name, aProperty.net_wm_name, inbound);
     JNIEnv *JavaEnv = GetJavaEnv();
     if (JavaEnv && JavaCmdEntryPointClass) {
         logd( "ready to create view");
-        Window aWindow = aProperty.window;
-        Window aTransient = aProperty.transient;
-        Window aLeader = aProperty.leader;
-        int aType = aProperty.window_type;
-        jstring wm_name = NULL, net_wm_name = NULL, wm_class = NULL;
-        if (util_is_valid_utf8(aProperty.net_wm_name)) {
-            net_wm_name = (*JavaEnv)->NewStringUTF(JavaEnv, aProperty.net_wm_name);
-        }
-        if (util_is_valid_utf8(aProperty.wm_name)) {
-            wm_name = (*JavaEnv)->NewStringUTF(JavaEnv, aProperty.wm_name);
-        }
-        if (util_is_valid_utf8(aProperty.wm_class)) {
-            wm_class = (*JavaEnv)->NewStringUTF(JavaEnv, aProperty.wm_class);
-        }
-        int offsetX = widget.pWin->drawable.x;
-        int offsetY = widget.pWin->drawable.y;
-        int width = widget.pWin->drawable.width;
-        int height = widget.pWin->drawable.height;
-//        int index = widget.index;
-        WindowPtr windowPtr = widget.pWin;
-        Window window = widget.window;
-        jmethodID method = cache_static_method(JavaEnv, JavaCmdEntryPointClass, &m_startOrUpdateWindow,
-                                               "startOrUpdateWindow",
-                                               "(JJJILjava/lang/String;Ljava/lang/String;IIIIIJJJIILandroid/graphics/Bitmap;ZIZJZ)V");
-        (*JavaEnv)->CallStaticVoidMethod(JavaEnv, JavaCmdEntryPointClass, method,
-                                         aWindow, aTransient, aLeader, aType, wm_class,
-                                         net_wm_name == NULL ? wm_name : net_wm_name,
-                                         offsetX, offsetY, width, height, 0,
-                                         (long) windowPtr, (long) window, (long) taskTo,
-                                         aProperty.support_wm_delete, aProperty.support_motif,
-                                         aProperty.icon ? aProperty.icon : NULL, inbound, clientNum,
-                                         false, aWindow, true);
-        // 清理局部引用
-        if (wm_name) (*JavaEnv)->DeleteLocalRef(JavaEnv, wm_name);
-        if (net_wm_name) (*JavaEnv)->DeleteLocalRef(JavaEnv, net_wm_name);
-        if (wm_class) (*JavaEnv)->DeleteLocalRef(JavaEnv, wm_class);
-
+        call_start_or_update_window(JavaEnv, widget.pWin,
+                                    aProperty.window, widget.window,
+                                    aProperty.transient, aProperty.leader,
+                                    (int) aProperty.window_type,
+                                    taskTo, 0, &aProperty,
+                                    inbound, false, aProperty.window, true);
     }
 }
 
@@ -1350,26 +1404,7 @@ void android_create_or_map_window(WindAttribute attribute, WindProperty prop, Wi
     JNIEnv *JavaEnv = GetJavaEnv();
     if (JavaEnv && JavaCmdEntryPointClass) {
         logd( "key_process ready to create window %x", attribute.window);
-        Window aid = attribute.window;
-        Window aTransient = prop.transient;
-        Window aLeader = prop.leader;
-        int aType = attribute.override_window_type ? attribute.override_window_type :prop.window_type;
-        jstring wm_name = NULL, net_wm_name = NULL, wm_class = NULL;
-        if (util_is_valid_utf8(prop.net_wm_name)) {
-            net_wm_name = (*JavaEnv)->NewStringUTF(JavaEnv, prop.net_wm_name);
-        }
-        if (util_is_valid_utf8(prop.wm_name)) {
-            wm_name = (*JavaEnv)->NewStringUTF(JavaEnv, prop.wm_name);
-        }
-        if (util_is_valid_utf8(prop.wm_class)) {
-            wm_class = (*JavaEnv)->NewStringUTF(JavaEnv, prop.wm_class);
-        }
-        int offsetX = attribute.pWin->drawable.x;
-        int offsetY = attribute.pWin->drawable.y;
-        int width = attribute.pWin->drawable.width;
-        int height = attribute.pWin->drawable.height;
-        int index = attribute.index;
-        WindowPtr windowPtr = attribute.pWin;
+        int aType = attribute.override_window_type ? attribute.override_window_type : prop.window_type;
         /* isActivity 必须和 native 侧已经判好的宿主种类一致：它决定 Java 是启动一个
          * 独立 Activity 任务（有桌面窗口、进 dock、要 100~200ms 才画出来）还是挂一个
          * 浮层 View。以前这里写死 true，于是 android_frame 分支判成 VIEW 的窗口
@@ -1379,22 +1414,13 @@ void android_create_or_map_window(WindAttribute attribute, WindProperty prop, Wi
          * 任务没人收尾，于是"闪一下 + 留一个空任务"。
          * SYSTRAY 例外：宿主仍是 View，但 Java 侧要靠 isActivity=true 才能进
          * X_START_SYSTRAY 分支，不能按浮层处理。 */
-        Bool isActivity = (attribute.android_component == ANDROID_COMPONENT_ACTIVITY)
-                          || attribute.override_window_type == _WM_WINDOW_TYPE_SYSTRAY;
-        jmethodID method = cache_static_method(JavaEnv, JavaCmdEntryPointClass, &m_startOrUpdateWindow,
-                                               "startOrUpdateWindow",
-                                               "(JJJILjava/lang/String;Ljava/lang/String;IIIIIJJJIILandroid/graphics/Bitmap;ZIZJZ)V");
-        (*JavaEnv)->CallStaticVoidMethod(JavaEnv, JavaCmdEntryPointClass, method,
-                                         (long) aid, (long) aTransient, (long) aLeader, aType,
-                                         wm_class, net_wm_name == NULL ? wm_name : net_wm_name,
-                                         offsetX, offsetY, width, height, index,
-                                         (long) windowPtr, (long) aid, (long) taskTo,
-                                         prop.support_wm_delete, prop.support_motif,
-                                         prop.icon ? prop.icon : NULL, inbound, clientNum,
-                                         isActivity, (long) attribute.child, create);
-//        free(prop.net_wm_name);
-//        free(prop.wm_class);
-//        free(prop.wm_name);
+        const bool isActivity = (attribute.android_component == ANDROID_COMPONENT_ACTIVITY)
+                                || attribute.override_window_type == _WM_WINDOW_TYPE_SYSTRAY;
+        call_start_or_update_window(JavaEnv, attribute.pWin,
+                                    attribute.window, attribute.window,
+                                    prop.transient, prop.leader, aType,
+                                    taskTo, attribute.index, &prop,
+                                    inbound, isActivity, attribute.child, create);
     }
 }
 
@@ -2452,129 +2478,7 @@ int property_lookup_string(PropertyPtr *result, WindowPtr pWin, char* name)
 
 void property_get(WindowPtr pWin, WindProperty *prop) {
     CHECK_WITH_PROP;
-    PropertyPtr pProper = pWin->optional->userProps;
-    unsigned char *propData;
-    prop->window = pWin->drawable.id;
-    bool overrideRedirect = pWin->overrideRedirect;
-//    loge( "prop start================================>");
-//    loge( "prop window:%lx realized:%d", pWin->drawable.id, pWin->realized);
-//    loge( "prop window:%lx overrideRedirect:%d", pWin->drawable.id, overrideRedirect);
-    while (pProper) {
-        ATOM name = pProper->propertyName;
-        propData = pProper->data;
-//        loge( "GET property NAME:%s", NameForAtom(name))
-        if (STRING_EQUAL(NameForAtom(name), WINDOW_TYPE)) {
-            Atom *atoms = (Atom *) propData;
-            for (int i = 0; i < pProper->size; i++) {
-                char *type = NameForAtom(atoms[i]);
-//                loge( "prop window:%lx type:%s atom:%d", pWin->drawable.id, type, atoms[i]);
-                if (atoms[i] == _WM_WINDOW_TYPE_SYSTRAY) {
-                    prop->window_type = _WM_WINDOW_TYPE_SYSTRAY;
-                    break;
-                }
-                if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_NORMAL)) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_NORMAL;
-                    if (!overrideRedirect) {
-                        break;
-                    } else {
-                        prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
-                    }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), "_NET_WM_WINDOW_TYPE_SPLASH")) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_SPLASH;
-                    if (!overrideRedirect) {
-                        break;
-                    }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")) {
-                    prop->support_motif = 1;
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_DIALOG)) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_DIALOG;
-                    if (!overrideRedirect) {
-                        break;
-                    } else {
-                        prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
-                    }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_UTILITY)) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_UTILITY;
-                    if (overrideRedirect) {
-                        break;
-                    }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_POPUP)) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_POPUP_MENU;
-                    if (overrideRedirect) {
-                        break;
-                    }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_MENU)) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_MENU;
-                    if (overrideRedirect) {
-                        break;
-                    }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_TOOLTIP)) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_TOOLTIP;
-                    if (overrideRedirect) {
-                        break;
-                    }
-                } else if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_TYPE_COMBO)) {
-                    prop->window_type = _NET_WM_WINDOW_TYPE_COMBO;
-                    if (overrideRedirect) {
-                        break;
-                    }
-                } else {
-                    prop->window_type = atoms[i];
-                }
-//                loge( "get_window_property window:%lx type:%d", prop->window, prop->window_type)
-            }
-        } else if (STRING_EQUAL(NameForAtom(name), WINDWO_TRANSIENT_FOR)) {
-            prop->transient = ((Window *) propData)[0];
-            // loge( "prop window:%x transient:%x", pWin->drawable.id, prop->transient);
-        } else if (STRING_EQUAL(NameForAtom(name), WINDOW_CLIENT_LEADER)) {
-            prop->leader = ((Window *) propData)[0];
-//             loge( "prop window:%x leader:%x", pWin->drawable.id, prop->leader);
-        } else if (STRING_EQUAL(NameForAtom(name), NET_WINDOW_NAME)) {
-            char *name_copy = property_copy_data(propData, pProper->size);
-            prop->net_wm_name = name_copy;
-//             loge( "prop_window:%x net_wm_name:%s", pWin->drawable.id, prop->net_wm_name);
-        } else if (STRING_EQUAL(NameForAtom(name), WINDOW_CLASS)) {
-            char *name_copy = property_copy_data(propData, pProper->size);
-            prop->wm_class = name_copy;
-//              loge( "prop_window:%x wm_class:%s", pWin->drawable.id, prop->wm_class);
-        } else if (STRING_EQUAL(NameForAtom(name), WINDOW_NAME)) {
-            char *name_copy = property_copy_data(propData, pProper->size);
-            prop->wm_name = name_copy;
-//             loge( "prop_window:%x wm_name:%s", pWin->drawable.id, prop->wm_name);
-        } else if (STRING_EQUAL(NameForAtom(name), WINDOW_ICON)) {
-            int *icon_data = (int *) propData;
-            int width = *icon_data;
-            int height = *(icon_data + 1);
-            int *imageData = (int *) (icon_data + 2);
-            prop->icon = property_icon_convert_bitmap(imageData, width, height);
-        } else if (STRING_EQUAL(NameForAtom(name), WINDOW_PROTOCOLS)) {
-            Atom *atoms = (Atom *) propData;
-            for (int i = 0; i < pProper->size; i++) {
-                if (STRING_EQUAL(NameForAtom(atoms[i]), WINDOW_DELETE_WINDOW)) {
-                    prop->support_wm_delete = TRUE;
-                }
-                // loge( "prop window:%x protocol:%s", pWin->drawable.id, NameForAtom(atoms[i]));
-            }
-        } else if (STRING_EQUAL(NameForAtom(name), WINDOW_X11_PID)) {
-            long pid = (propData[0]);
-            prop->pid = *propData;
-//            loge( "prop window:%x pid:%d size:%d format:%d pid:%ld",
-//            pWin->drawable.id, prop->pid, pProper->size, pProper->format, pid);
-            //TODO revert from steam
-//        } else if(STRING_EQUAL(NameForAtom(name), "STEAM_GAME")) {
-//            prop->window_type = _NET_WM_WINDOW_TYPE_NORMAL;
-        } else if (STRING_EQUAL(NameForAtom(name), WINDOW_MOTIF_WM_HINTS)) {
-//            unsigned long *data = ((unsigned long *) propData);
-            prop->support_motif = property_get_motif_hints(name, (uint32_t *) pProper->data,
-                                                           pProper->size,
-                                                           pProper->format);
-        }
-        pProper = pProper->next;
-    }
-//    if(prop->window_type == 0){
-//        prop->window_type = _NET_WM_WINDOW_TYPE_NORMAL;
-//    }
-    // loge( "prop end================================>");
+    property_get_impl(pWin, prop, true);
 }
 
 char *property_copy_data(const char *propData, int size) {

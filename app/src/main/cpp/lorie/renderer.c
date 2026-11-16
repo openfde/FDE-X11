@@ -939,6 +939,23 @@ void renderer_set_cursor_coordinates(int x, int y) {
 static void draw(GLuint id, float x0, float y0, float x1, float y1, uint8_t flip);
 static void draw_alpha(GLuint id, float x0, float y0, float x1, float y1, uint8_t flip);
 
+/* 相对窗口左上角的像素矩形 → GL 的 NDC 四边形。
+ * DRI 层和 inbounds widget 用的是同一套换算，以前各写一遍，
+ * 以后调 viewport/坐标系只要改这里。rel_* 是相对窗口原点的坐标。 */
+typedef struct {
+    float x0, y0, x1, y1;
+} GlQuad;
+
+static GlQuad quad_for_rect(float rel_x, float rel_y, float w, float h,
+                            float win_w, float win_h) {
+    GlQuad q;
+    q.x0 = rel_x * 2.0f / win_w - 1.0f;
+    q.y0 = rel_y * 2.0f / win_h - 1.0f;
+    q.x1 = q.x0 + w / win_w * 2.0f;
+    q.y1 = q.y0 + h / win_h * 2.0f;
+    return q;
+}
+
 static bool draw_cursor_1(int index, Window window);
 
 
@@ -1046,89 +1063,43 @@ int renderer_redraw_traversal_1(JNIEnv *env, uint8_t flip, int index, Window win
         return FALSE;
     }
 
-//    logd("renderer_redraw_traversal_1 eglSurface:%p index:%d width:%.f height:%.f x:%.f y:%.f id:%d", eglSurface,
-//         index, width, height, attr->offset_x, attr->offset_y, id);
     checkGlError();
-    if(id){
-        glViewport(0, 0, width, height);
-//        loge("renderer_redraw_traversal_1 id:%d", id);
-        draw(id, -1.f, -1.f, 1.f, 1.f, flip);
-    }
-    if(dri_id && attr->dri_pWin){
-        glViewport(0, 0, width, height);
-//        int window_offsetx = (int)attr->offset_x;
-//        int window_offsety = (int)attr->offset_y;
-//
+    glViewport(0, 0, width, height);
+    draw(id, -1.f, -1.f, 1.f, 1.f, flip);
+
+    if (dri_id && attr->dri_pWin) {
         WindowPtr dri_pWin = attr->dri_pWin;
-//        int window_drioffsetx = dri_pWin->drawable.x;
-//        int window_drioffsety = dri_pWin->drawable.y;
-//        int relative_x = attr->dri_x;
-//        int relative_y = attr->dri_y;
-//
-////      (window_drioffsety - window_offsety) * 2
-//        int viewport_y = height - (dri_pWin->drawable.height +  window_drioffsety - window_offsety + relative_y);
-//        int viewport_x = width - (dri_pWin->drawable.width +  window_drioffsetx - window_offsetx + relative_x);
-//        // glViewport(viewport_x, viewport_y, dri_pWin->drawable.width, dri_pWin->drawable.height);
-//        glViewport(relative_x, viewport_y, dri_pWin->drawable.width, dri_pWin->drawable.height);
-//
-//        logd("renderer_redraw_traversal_1 relative_y:%d", relative_y);
-//        logd("renderer_redraw_traversal_1 relative_x:%d", relative_x);
-//        logd("renderer_redraw_traversal_1 dri_height:%d", dri_pWin->drawable.height);
-//        logd("renderer_redraw_traversal_1 dri_width:%d", dri_pWin->drawable.width);
-//        logd("renderer_redraw_traversal_1 window_offsetx:%d", window_offsetx);
-//        logd("renderer_redraw_traversal_1 window_offsety:%d", window_offsety);
-//        logd("renderer_redraw_traversal_1 window_drioffsetx:%d", window_drioffsetx);
-//        logd("renderer_redraw_traversal_1 window_drioffsety:%d", window_drioffsety);
-//
-//        draw(dri_id, -1.f, -1.f, 1.f, 1.f, flip);
 
-
+        /* DRI 层是"在窗口内容里再画一块硬件缓冲"：位置 = 窗口内偏移 + DRI 偏移。
+         * 高度用 glViewport 前的窗口坐标系换算成 NDC，交给 draw()。 */
         float x = attr->dri_x + attr->offset_x;
         float y = attr->dri_y + attr->offset_y;
-        float w = dri_pWin->drawable.width;
-        float h = dri_pWin->drawable.height;
-        float x0 = (x - attr->offset_x) * 2.0f / width - 1.0f;
-        float y0 = (y - attr->offset_y) * 2.0f / height - 1.0f;
-        float x1 = x0 + w / width * 2.0f;
-        float y1 = y0 + h / height * 2.0f;
-//        logd("renderer_redraw_traversal_dri x:%d", attr->dri_x);
-//        logd("renderer_redraw_traversal_dri y:%d", attr->dri_y);
-//        logd("renderer_redraw_traversal_dri w:%d", dri_pWin->drawable.width);
-//        logd("renderer_redraw_traversal_dri h:%d", dri_pWin->drawable.height);
-
-        draw(dri_id, x0, y0, x1, y1, flip);
+        GlQuad quad = quad_for_rect(x - attr->offset_x, y - attr->offset_y,
+                                    dri_pWin->drawable.width, dri_pWin->drawable.height,
+                                    width, height);
+        draw(dri_id, quad.x0, quad.y0, quad.x1, quad.y1, flip);
     }
 
     glViewport(0, 0, width, height);
-    if(attr->widget_size > 0){
-        for(int i = 0 ; i < attr->widget_size ; i ++){
+    if (attr->widget_size > 0) {
+        for (int i = 0; i < attr->widget_size; i++) {
             Widget widget = attr->widgets[i];
-            logd("renderer_redraw_traversal_1 widget window:%x w:%.0f h:%.0f tid:%d ", widget.window, widget.width , widget.height,
-                 widget.texture_id);
-            if((int)widget.texture_id <= 0 || !widget.window || !widget.pWin
-               || !widget.inbounds || !widget.width || !widget.height
-               || !widget.pWin->realized){
+            if ((int) widget.texture_id <= 0 || !widget.window || !widget.pWin
+                || !widget.inbounds || !widget.width || !widget.height
+                || !widget.pWin->realized) {
                 continue;
             }
-//            logd("renderer_redraw_traversal_1 text 1")
             android_update_widget_texture(&widget);
-//            logd("renderer_redraw_traversal_1 text 2")
-            float x = widget.offset_x;
-            float y = widget.offset_y;
-            float w = widget.width;
-            float h = widget.height;
-            float x0 = (x - attr->offset_x) * 2.0f / width - 1.0f;
-            float y0 = (y - attr->offset_y) * 2.0f / height - 1.0f;
-            float x1 = x0 + w / width * 2.0f;
-            float y1 = y0 + h / height * 2.0f;
+            GlQuad quad = quad_for_rect(widget.offset_x - attr->offset_x,
+                                        widget.offset_y - attr->offset_y,
+                                        widget.width, widget.height,
+                                        width, height);
             if (widget.has_alpha) {
                 // ARGB32 子窗口：透明区域透出父窗口的内容，而不是画成黑底
-                draw_alpha(widget.texture_id, x0, y0, x1, y1, flip);
+                draw_alpha(widget.texture_id, quad.x0, quad.y0, quad.x1, quad.y1, flip);
             } else {
-                draw(widget.texture_id, x0, y0, x1, y1, flip);
+                draw(widget.texture_id, quad.x0, quad.y0, quad.x1, quad.y1, flip);
             }
-            logd("renderer_redraw_traversal_1 text 3")
-//            logd("renderer_redraw_traversal x0:%.5f y0:%.5f x1:%.5f y1:%.5f", x0, y0, x1, y1);
         }
     }
 //    }

@@ -18,49 +18,11 @@
 #include "surface_manager.h"
 
 
-// 优化后的 printWindAttributeFormatted 函数
-static void printWindAttributeFormatted(const WindAttribute* attr, const char* tag) {
-    if (attr == nullptr) {
-        logd("[%s] WindAttribute is NULL\n", tag);
-        return;
-    }
-
-    logd("┌─── WindAttribute: %s ───", tag);
-    logd("├─ Graphics:");
-    logd("│   texture_id: %u, dri_texture_id: %u", attr->texture_id, attr->dri_texture_id);
-    logd("│   size: %.1fx%.1f, offset: (%.1f,%.1f)", attr->width, attr->height, attr->offset_x, attr->offset_y);
-
-    logd("├─ DRI Info:");
-    logd("│   dri_size: %dx%d, dri_pos: (%d,%d)", attr->dri_w, attr->dri_h, attr->dri_x, attr->dri_y);
-
-    logd("├─ Window IDs:");
-    logd("│   window: 0x%lx, child: 0x%lx, frame: 0x%lx",
-         static_cast<unsigned long>(attr->window),
-         static_cast<unsigned long>(attr->child),
-         static_cast<unsigned long>(attr->frame));
-    logd("│   pWin: %p, dri_pWin: %p",
-         static_cast<void*>(attr->pWin),
-         static_cast<void*>(attr->dri_pWin));
-
-    logd("├─ EGL/Widgets:");
-    logd("│   EGLSurface: %p", static_cast<void*>(attr->sfc));
-    logd("│   widget: %p, widgets: %p (size: %d)",
-         static_cast<void*>(attr->widget),
-         static_cast<void*>(attr->widgets),
-         attr->widget_size);
-
-    logd("├─ Flags & Status:");
-    logd("│   discard: %d, level: %d, status: %d", attr->discard, attr->level, attr->status);
-    logd("│   system_tray: %s, dock_sent: %s",
-         attr->system_tray ? "YES" : "NO",
-         attr->dock_sent ? "YES" : "NO");
-
-    logd("├─ Android:");
-    logd("│   override_window_type: %d, android_component: %d",
-         attr->override_window_type, attr->android_component);
-
-    logd("└────────────────────────────");
-
+// 一个 widget 槽位是否还在用：被裁掉/移除的槽位会被清零或标 discard，两个筛选
+// pass 必须用同一判据，否则"数出来 N 个、拷贝时只拷到 M 个"，数组里就会留空洞。
+static bool widget_slot_alive(const Widget *widget) {
+    return widget && !widget->discard
+           && widget->window != 0 && widget->width != 0 && widget->height != 0;
 }
 
 ::SurfaceManager *SurfaceManager::create() {
@@ -94,59 +56,52 @@ int SurfaceManager::remove_widget(Window window) {
     for (auto &pair: window_attrs) {
         if (pair.second.widget_size == 0) {
             continue;
-        } else {
-            bool update = false;
-            size_t size = pair.second.widget_size;
-            for (int i = 0; i < pair.second.widget_size; ++i) {
-                Widget* widget = &pair.second.widgets[i];
-                if (widget->window == window) {
-                    update = true;
-//                    memset(widget, 0, sizeof(Widget));
-//                    widget->window = 0;
-//                    widget->texture_id = 0;
-                    widget->width = 0;
-                    widget->sfc = NULL;
-                    widget->height = 0;
-                    widget->offset_x = 0;
-                    widget->offset_y = 0;
-                    widget->task_to = 0;
-                    widget->pWin = NULL;
-                    size --;
-//                    pair.second.widget_size--;
+        }
+        bool update = false;
+        for (int i = 0; i < pair.second.widget_size; ++i) {
+            Widget* widget = &pair.second.widgets[i];
+            if (widget->window == window) {
+                update = true;
+                /* 只清零尺寸/表面，window 字段保留：后面的筛选靠 width==0 把它排除，
+                 * 这样即便同一窗口有多个槽位也能一起清掉。 */
+                widget->width = 0;
+                widget->sfc = NULL;
+                widget->height = 0;
+                widget->offset_x = 0;
+                widget->offset_y = 0;
+                widget->task_to = 0;
+                widget->pWin = NULL;
+            }
+        }
+        if (update) {
+            size_t keep = 0;
+            for (size_t i = 0; i < pair.second.widget_size; i++) {
+                if (widget_slot_alive(&pair.second.widgets[i])) {
+                    keep++;
                 }
             }
-            if(update){
-                size_t keep = 0;
-                for (size_t i = 0; i < pair.second.widget_size; i++) {
-                    Widget* widget = &pair.second.widgets[i];
-                    if (!widget->discard && widget->window != 0 && widget->width != 0 && widget->height != 0) {
-                        keep++;
-                    }
+            Widget *filtered_widgets = NULL;
+            if (keep > 0) {
+                filtered_widgets = (Widget *) malloc(keep * sizeof(Widget));
+                if (filtered_widgets == NULL) {
+                    return FALSE;
                 }
-                Widget *filtered_widgets = NULL;
-                if (keep > 0) {
-                    filtered_widgets = (Widget *)malloc(keep * sizeof(Widget));
-                    if(filtered_widgets == NULL){
-                        return FALSE;
-                    }
+            }
+            size_t index = 0;
+            for (size_t i = 0; i < pair.second.widget_size; i++) {
+                if (widget_slot_alive(&pair.second.widgets[i])) {
+                    filtered_widgets[index] = pair.second.widgets[i];
+                    index++;
                 }
-                size_t index = 0;
-                for (size_t i = 0; i < pair.second.widget_size; i++) {
-                    Widget* widget = &pair.second.widgets[i];
-                    if (!widget->discard && widget->window != 0 && widget->width != 0 && widget->height != 0) {
-                        filtered_widgets[index] = *widget;
-                        index++;
-                    }
-                }
-                WindAttribute *win_attr = find_window(pair.first);
-                if (win_attr) {
-                    free(win_attr->widgets);
-                    win_attr->widgets = filtered_widgets;
-                    win_attr->widget_size = (int) index;
-                    win_attr->widget_capacity = (int) keep;
-                } else {
-                    free(filtered_widgets);
-                }
+            }
+            WindAttribute *win_attr = find_window(pair.first);
+            if (win_attr) {
+                free(win_attr->widgets);
+                win_attr->widgets = filtered_widgets;
+                win_attr->widget_size = (int) index;
+                win_attr->widget_capacity = (int) keep;
+            } else {
+                free(filtered_widgets);
             }
         }
 //        LogWindAttribute(pair.first, pair.second);
@@ -155,14 +110,13 @@ int SurfaceManager::remove_widget(Window window) {
 }
 
 WindAttribute* SurfaceManager::find_window(Window window) {
-    if(window_attrs.count(window)){
-        WindAttribute *attr = &window_attrs[window];
-//        logd("found attr window:%x", window);
-        return attr;
-    } else {
-        logd("not found window:%x", window);
-        return NULL;
+    // 一次哈希查找；原来 count() + [] 查两次，窗口多时这是渲染热路径上的浪费
+    auto it = window_attrs.find(window);
+    if (it != window_attrs.end()) {
+        return &it->second;
     }
+    logd("not found window:%x", window);
+    return NULL;
 }
 
 WindAttribute* SurfaceManager::find_window_in_type(Window window, int type) {
@@ -199,7 +153,7 @@ Widget* SurfaceManager::find_widget(Window window) {
     return NULL;
 }
 
-int compare_by_level_desc(const void *a, const void *b) {
+static int compare_by_level_desc(const void *a, const void *b) {
     WindAttribute *attrA = (WindAttribute *)a;
     WindAttribute *attrB = (WindAttribute *)b;
     return attrB->level - attrA->level;
@@ -281,14 +235,8 @@ void SurfaceManager::traversal_log_window(){
         logd("no window for android");
         return;
     }
-//    logd("traversal_window_attrs>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>");
-    for (const auto& pair : window_attrs)
-    {
-//        LogWindAttribute(pair.first, pair.second);
-//        printWindAttributeFormatted(&pair.second, "traversal_window_attrs");
-    }
-//    logd("traversal_window_attrs<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<");
-
+    // 逐窗口打印曾经在这里，但每条日志都要拼整行字符串、在渲染热路径上刷屏，
+    // 已经全部注释掉；这里只保留"空表"这一条诊断。需要看细节时用 LogWindAttribute()。
 }
 
 

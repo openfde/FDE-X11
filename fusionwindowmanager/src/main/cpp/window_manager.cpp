@@ -548,11 +548,6 @@ void WindowManager::OnUnmapNotify(const XUnmapEvent &ev)
         screen_info = c->screen_info;
         if ((ev.event == screen_info->xroot) && (ev.send_event)) {
             if (!FLAG_TEST(c->xfwm_flags, XFWM_FLAG_VISIBLE)) {
-                // TRACE ("ICCCM UnmapNotify for \"%s\"", c->name);
-                // list_of_windows = clientListTransientOrModal (c);
-                // clientPassFocus (screen_info, c, list_of_windows);
-//                clientUnframe(c, FALSE);
-                // g_list_free (list_of_windows);
             }
 
 
@@ -1010,37 +1005,7 @@ void WindowManager::OnPropertyNotify(XEvent e)
         else if (ev->atom == XA_WM_HINTS)
         {
             logd("client \"%s\" (0x%lx) has received a XA_WM_HINTS notify", c->name, c->window);
-
-            /* Free previous wmhints if any */
-            if (c->wmhints)
-            {
-                XFree(c->wmhints);
-            }
-
-            myDisplayErrorTrapPush(display_info);
-            c->wmhints = XGetWMHints(display_info->dpy, c->window);
-            myDisplayErrorTrapPopIgnored(display_info);
-
-            if (c->wmhints)
-            {
-                if (c->wmhints->flags & WindowGroupHint)
-                {
-                    c->group_leader = c->wmhints->window_group;
-                }
-                // if ((c->wmhints->flags & IconPixmapHint) && (screen_info->params->show_app_icon))
-                // {
-                // clientUpdateIcon(c);
-                // }
-                if (HINTS_ACCEPT_INPUT(c->wmhints))
-                {
-                    FLAG_SET(c->wm_flags, WM_FLAG_INPUT);
-                }
-                else
-                {
-                    FLAG_UNSET(c->wm_flags, WM_FLAG_INPUT);
-                }
-            }
-            // clientUpdateUrgency(c);
+            handleWmHintsNotify(c);
         }
         else if (ev->atom == display_info->atoms[WM_PROTOCOLS])
         {
@@ -1054,10 +1019,6 @@ void WindowManager::OnPropertyNotify(XEvent e)
             logd("client \"%s\" (0x%lx) has received a WM_TRANSIENT_FOR notify", c->name, c->window);
             c->transient_for = None;
             getTransientFor(display_info, c->screen_info->xroot, c->window, &w);
-            // if (clientCheckTransientWindow(c, w))
-            // {
-            //     c->transient_for = w;
-            // }
             /* Recompute window type as it may have changed */
             clientWindowType(c);
         }
@@ -1146,6 +1107,37 @@ void WindowManager::OnPropertyNotify(XEvent e)
         // placeSidewalks(screen_info, screen_info->params->wrap_workspaces);
     }
 
+}
+
+/* WM_HINTS 变化：重读 hints，同步 group_leader 和"是否接受输入"标志。
+ * 单独拎出来是因为它是 OnPropertyNotify 里唯一需要持有/释放 X 资源的长分支。 */
+void WindowManager::handleWmHintsNotify(Client *c)
+{
+    /* Free previous wmhints if any */
+    if (c->wmhints)
+    {
+        XFree(c->wmhints);
+    }
+
+    myDisplayErrorTrapPush(display_info);
+    c->wmhints = XGetWMHints(display_info->dpy, c->window);
+    myDisplayErrorTrapPopIgnored(display_info);
+
+    if (c->wmhints)
+    {
+        if (c->wmhints->flags & WindowGroupHint)
+        {
+            c->group_leader = c->wmhints->window_group;
+        }
+        if (HINTS_ACCEPT_INPUT(c->wmhints))
+        {
+            FLAG_SET(c->wm_flags, WM_FLAG_INPUT);
+        }
+        else
+        {
+            FLAG_UNSET(c->wm_flags, WM_FLAG_INPUT);
+        }
+    }
 }
 
 int WindowManager::OnXError(Display *display, XErrorEvent *e)
@@ -1396,7 +1388,6 @@ void WindowManager::Run()
                 break;
             case ClientMessage:
                 ProcessClientMessage(e);
-                // HandleClientMessage(e);
                 break;
             default:
                 break;
@@ -1412,7 +1403,6 @@ void WindowManager::Run()
 
 void WindowManager::ProcessClientMessage(XEvent e)
 {
-    ScreenInfo *screen_info;
     Client *c;
     XClientMessageEvent *ev = (XClientMessageEvent *)&e.xclient;
     logd("ProcessClientMessage window (0x%lx) %s", ev->window, XGetAtomName(display_, ev->message_type));
@@ -1424,184 +1414,197 @@ void WindowManager::ProcessClientMessage(XEvent e)
     c = myDisplayGetClientFromWindow (display_info, ev->window, SEARCH_WINDOW);
     if (c)
     {
-        logd("format:%d",ev->format)
-        if ((ev->message_type == display_info->atoms[WM_CHANGE_STATE]) && (ev->format == 32) && (ev->data.l[0] == IconicState))
-        {
-            logd("client \"%s\" (0x%lx) has received a WM_CHANGE_STATE event", c->name, c->window);
-            if (!FLAG_TEST (c->flags, CLIENT_FLAG_ICONIFIED))
-            {
-                clientWithdraw (c, c->win_workspace, TRUE);
-            }
-        }
-        else if ((ev->message_type == display_info->atoms[NET_WM_DESKTOP]) && (ev->format == 32))
-        {
-            logd("client \"%s\" (0x%lx) has received a NET_WM_DESKTOP event", c->name, c->window);
-            // clientUpdateNetWmDesktop (c, ev);
-        }
-        else if ((ev->message_type == display_info->atoms[NET_CLOSE_WINDOW]) && (ev->format == 32))
-        {
-            logd("client \"%s\" (0x%lx) has received a NET_CLOSE_WINDOW event", c->name, c->window);
-            clientClose (c);
-        }
-        else if ((ev->message_type == display_info->atoms[NET_WM_STATE]) && (ev->format == 32))
-        {
-
-            Atom a1 = (Atom)ev->data.l[1];
-            Atom a2 = (Atom)ev->data.l[2];
-            bool fullscreen =
-                a1 == display_info->atoms[NET_WM_STATE_FULLSCREEN] ||
-                a2 == display_info->atoms[NET_WM_STATE_FULLSCREEN];
-            // 这条消息到底是不是在说"最大化"。以前不看这个，任何未被识别成
-            // wm_action 的 _NET_WM_STATE（FOCUSED / DEMANDS_ATTENTION / …）都会掉进
-            // else 分支被 setMaximizedState(TRUE)，表现就是"还原之后随便一条状态消息
-            // 就让窗口跳回最大化"。
-            bool maximize_atom =
-                a1 == display_info->atoms[NET_WM_STATE_MAXIMIZED_HORZ] ||
-                a2 == display_info->atoms[NET_WM_STATE_MAXIMIZED_HORZ] ||
-                a1 == display_info->atoms[NET_WM_STATE_MAXIMIZED_VERT] ||
-                a2 == display_info->atoms[NET_WM_STATE_MAXIMIZED_VERT];
-            bool was_fullscreen = FLAG_TEST(c->flags, CLIENT_FLAG_FULLSCREEN);
-            //TODO operation in decoration
-            int wm_action = clientUpdateNetState (c, ev);
-            bool now_fullscreen = FLAG_TEST(c->flags, CLIENT_FLAG_FULLSCREEN);
-            if(fullscreen){
-                // 客户端（WPS PPT）会重复发送相同的 _NET_WM_STATE_FULLSCREEN 请求，
-                // 只有全屏状态真正变化时才通知 Java：否则 executeTaskOperation(op=2, toggle 语义)
-                // 会被调用两次，导致刚进入全屏又被切回窗口化
-                if (was_fullscreen == now_fullscreen) {
-                    logd("fullscreen_debug duplicate NET_WM_STATE_FULLSCREEN ignored, state:%d",
-                         now_fullscreen ? 1 : 0);
-                    return;
-                }
-                wm_action = WINDOW_ACTION_FULLSCREEN;
-            }
-            logd("NET_WM_STATE_FULLSCREEN window (0x%lx) a1:%s a2:%s wm_action:%d", ev->window, XGetAtomName(display_, a1),
-                XGetAtomName(display_, a2), wm_action);
-            if(fullscreen){
-                setMaximizedState(ev->window, TRUE);
-            } else if(wm_action == WINDOW_ACTION_MAXIMIZED_REMOVE){
-                setMaximizedState(ev->window, FALSE);
-            } else if(maximize_atom){
-                setMaximizedState(ev->window, TRUE);
-            } else {
-                // 和最大化无关的状态变化（FOCUSED / HIDDEN / …）：不要碰最大化状态，
-                // 否则刚还原的窗口会被重新标成 MAXIMIZED。
-                logd("NET_WM_STATE: not a maximize/fullscreen message (wm_action:%d), leave maximize state alone",
-                     wm_action);
-            }
-            logd("client \"%s\" (0x%lx) has received a NET_WM_STATE event action:%d", c->name, c->window, wm_action);
-            logd("fullscreen_debug NET_WM_STATE client:0x%lx frame:0x%lx fullscreen:%d wm_action:%d",
-                 c->window, c->frame, fullscreen ? 1 : 0, wm_action);
-            jmethodID method = GlobalEnv->GetStaticMethodID(staticClass,
-                                                            "updateWmStateClient", "(IJ)V");
-            GlobalEnv->CallStaticVoidMethod(staticClass, method, wm_action, c->frame);
-            logd("fullscreen_debug updateWmStateClient called window:0x%lx wm_action:%d", c->frame, wm_action);
-        }
-        else if ((ev->message_type == display_info->atoms[NET_WM_MOVERESIZE]) && (ev->format == 32))
-        {
-            logd("client \"%s\" (0x%lx) has received a NET_WM_MOVERESIZE event", c->name, c->window);
-            //TODO operation in decoration
-            clientNetMoveResize (c, ev);
-            syncConfigureRequest(0, 0, 0, 0, c->frame, true, 0);
-        }
-        else if ((ev->message_type == display_info->atoms[NET_MOVERESIZE_WINDOW]) && (ev->format == 32))
-        {
-            logd("client \"%s\" (0x%lx) has received a NET_MOVERESIZE_WINDOW event", c->name, c->window);
-            clientNetMoveResizeWindow (c, ev);
-        }
-        else if ((ev->message_type == display_info->atoms[NET_ACTIVE_WINDOW]) && (ev->format == 32))
-        {
-            logd("client \"%s\" (0x%lx) has received a NET_ACTIVE_WINDOW event", c->name, c->window);
-            clientHandleNetActiveWindow (c, (guint32) ev->data.l[1], (gboolean) (ev->data.l[0] == 1));
-        }
-        else if (ev->message_type == display_info->atoms[NET_REQUEST_FRAME_EXTENTS])
-        {
-            logd("client \"%s\" (0x%lx) has received a NET_REQUEST_FRAME_EXTENTS event", c->name, c->window);
-            // setNetFrameExtents (display_info, c->window, frameTop (c), frameLeft (c),
-            //  frameRight (c), frameBottom (c));
-        }
-        else if (ev->message_type == display_info->atoms[NET_WM_FULLSCREEN_MONITORS])
-        {
-            logd("client \"%s\" (0x%lx) has received a NET_WM_FULLSCREEN_MONITORS event", c->name, c->window);
-            // clientSetFullscreenMonitor (c, (gint) ev->data.l[0], (gint) ev->data.l[1],
-            //    (gint) ev->data.l[2], (gint) ev->data.l[3]);
-        }
-        else if ((ev->message_type == display_info->atoms[GTK_SHOW_WINDOW_MENU]) && (ev->format == 32))
-        {
-            logd("client \"%s\" (0x%lx) has received a GTK_SHOW_WINDOW_MENU event", c->name, c->window);
-            // show_window_menu (c, (gint) ev->data.l[1], (gint) ev->data.l[2], Button3, (Time) myDisplayGetCurrentTime (display_info), TRUE);
-        }
+        processClientMessageForClient(c, ev);
     }
     else
     {
-        screen_info = myDisplayGetScreenFromWindow (display_info, ev->window);
-        if (!screen_info)
+        processClientMessageForRoot(ev);
+    }
+}
+
+/* 普通客户端窗口上的 client message：_NET_WM_STATE / CLOSE / MOVERESIZE / ACTIVE … */
+void WindowManager::processClientMessageForClient(Client *c, XClientMessageEvent *ev)
+{
+    logd("format:%d",ev->format)
+    if ((ev->message_type == display_info->atoms[WM_CHANGE_STATE]) && (ev->format == 32) && (ev->data.l[0] == IconicState))
+    {
+        logd("client \"%s\" (0x%lx) has received a WM_CHANGE_STATE event", c->name, c->window);
+        if (!FLAG_TEST (c->flags, CLIENT_FLAG_ICONIFIED))
         {
-            return;
+            clientWithdraw (c, c->win_workspace, TRUE);
         }
+    }
+    else if ((ev->message_type == display_info->atoms[NET_WM_DESKTOP]) && (ev->format == 32))
+    {
+        logd("client \"%s\" (0x%lx) has received a NET_WM_DESKTOP event", c->name, c->window);
+        // clientUpdateNetWmDesktop (c, ev);
+    }
+    else if ((ev->message_type == display_info->atoms[NET_CLOSE_WINDOW]) && (ev->format == 32))
+    {
+        logd("client \"%s\" (0x%lx) has received a NET_CLOSE_WINDOW event", c->name, c->window);
+        clientClose (c);
+    }
+    else if ((ev->message_type == display_info->atoms[NET_WM_STATE]) && (ev->format == 32))
+    {
 
-        else if ((ev->message_type == display_info->atoms[MANAGER]) && (ev->format == 32))
-        {
-            Atom selection;
-
-            logd("window (0x%lx) has received a MANAGER event", ev->window);
-            selection = (Atom) ev->data.l[1];
-
-            if (myScreenCheckWMAtom (screen_info, selection))
-            {
-                logd("root has received a WM_Sn selection event");
-                display_info->quit = TRUE;
+        Atom a1 = (Atom)ev->data.l[1];
+        Atom a2 = (Atom)ev->data.l[2];
+        bool fullscreen =
+            a1 == display_info->atoms[NET_WM_STATE_FULLSCREEN] ||
+            a2 == display_info->atoms[NET_WM_STATE_FULLSCREEN];
+        // 这条消息到底是不是在说"最大化"。以前不看这个，任何未被识别成
+        // wm_action 的 _NET_WM_STATE（FOCUSED / DEMANDS_ATTENTION / …）都会掉进
+        // else 分支被 setMaximizedState(TRUE)，表现就是"还原之后随便一条状态消息
+        // 就让窗口跳回最大化"。
+        bool maximize_atom =
+            a1 == display_info->atoms[NET_WM_STATE_MAXIMIZED_HORZ] ||
+            a2 == display_info->atoms[NET_WM_STATE_MAXIMIZED_HORZ] ||
+            a1 == display_info->atoms[NET_WM_STATE_MAXIMIZED_VERT] ||
+            a2 == display_info->atoms[NET_WM_STATE_MAXIMIZED_VERT];
+        bool was_fullscreen = FLAG_TEST(c->flags, CLIENT_FLAG_FULLSCREEN);
+        //TODO operation in decoration
+        int wm_action = clientUpdateNetState (c, ev);
+        bool now_fullscreen = FLAG_TEST(c->flags, CLIENT_FLAG_FULLSCREEN);
+        if(fullscreen){
+            // 客户端（WPS PPT）会重复发送相同的 _NET_WM_STATE_FULLSCREEN 请求，
+            // 只有全屏状态真正变化时才通知 Java：否则 executeTaskOperation(op=2, toggle 语义)
+            // 会被调用两次，导致刚进入全屏又被切回窗口化
+            if (was_fullscreen == now_fullscreen) {
+                logd("fullscreen_debug duplicate NET_WM_STATE_FULLSCREEN ignored, state:%d",
+                     now_fullscreen ? 1 : 0);
+                return;
             }
+            wm_action = WINDOW_ACTION_FULLSCREEN;
         }
-        else if (ev->message_type == display_info->atoms[WM_PROTOCOLS])
-        {
-            if ((Atom) ev->data.l[0] == display_info->atoms[NET_WM_PING])
-            {
-                logd("root has received a NET_WM_PING (pong) event\n");
-                clientReceiveNetWMPong (screen_info, (guint32) ev->data.l[1]);
-            }
+        logd("NET_WM_STATE_FULLSCREEN window (0x%lx) a1:%s a2:%s wm_action:%d", ev->window, XGetAtomName(display_, a1),
+            XGetAtomName(display_, a2), wm_action);
+        if(fullscreen){
+            setMaximizedState(ev->window, TRUE);
+        } else if(wm_action == WINDOW_ACTION_MAXIMIZED_REMOVE){
+            setMaximizedState(ev->window, FALSE);
+        } else if(maximize_atom){
+            setMaximizedState(ev->window, TRUE);
+        } else {
+            // 和最大化无关的状态变化（FOCUSED / HIDDEN / …）：不要碰最大化状态，
+            // 否则刚还原的窗口会被重新标成 MAXIMIZED。
+            logd("NET_WM_STATE: not a maximize/fullscreen message (wm_action:%d), leave maximize state alone",
+                 wm_action);
         }
-        else if(ev->message_type == display_info->atoms[NET_SYSTEM_TRAY_OPCODE])
-        {
-            if(SYSTEM_TRAY_ENABLE && !system_tray){
-                XSetWindowAttributes attributes;
-                attributes.background_pixel = 0x80808080;
+        logd("client \"%s\" (0x%lx) has received a NET_WM_STATE event action:%d", c->name, c->window, wm_action);
+        logd("fullscreen_debug NET_WM_STATE client:0x%lx frame:0x%lx fullscreen:%d wm_action:%d",
+             c->window, c->frame, fullscreen ? 1 : 0, wm_action);
+        jmethodID method = GlobalEnv->GetStaticMethodID(staticClass,
+                                                        "updateWmStateClient", "(IJ)V");
+        GlobalEnv->CallStaticVoidMethod(staticClass, method, wm_action, c->frame);
+        logd("fullscreen_debug updateWmStateClient called window:0x%lx wm_action:%d", c->frame, wm_action);
+    }
+    else if ((ev->message_type == display_info->atoms[NET_WM_MOVERESIZE]) && (ev->format == 32))
+    {
+        logd("client \"%s\" (0x%lx) has received a NET_WM_MOVERESIZE event", c->name, c->window);
+        //TODO operation in decoration
+        clientNetMoveResize (c, ev);
+        syncConfigureRequest(0, 0, 0, 0, c->frame, true, 0);
+    }
+    else if ((ev->message_type == display_info->atoms[NET_MOVERESIZE_WINDOW]) && (ev->format == 32))
+    {
+        logd("client \"%s\" (0x%lx) has received a NET_MOVERESIZE_WINDOW event", c->name, c->window);
+        clientNetMoveResizeWindow (c, ev);
+    }
+    else if ((ev->message_type == display_info->atoms[NET_ACTIVE_WINDOW]) && (ev->format == 32))
+    {
+        logd("client \"%s\" (0x%lx) has received a NET_ACTIVE_WINDOW event", c->name, c->window);
+        clientHandleNetActiveWindow (c, (guint32) ev->data.l[1], (gboolean) (ev->data.l[0] == 1));
+    }
+    else if (ev->message_type == display_info->atoms[NET_REQUEST_FRAME_EXTENTS])
+    {
+        logd("client \"%s\" (0x%lx) has received a NET_REQUEST_FRAME_EXTENTS event", c->name, c->window);
+        // setNetFrameExtents (display_info, c->window, frameTop (c), frameLeft (c),
+        //  frameRight (c), frameBottom (c));
+    }
+    else if (ev->message_type == display_info->atoms[NET_WM_FULLSCREEN_MONITORS])
+    {
+        logd("client \"%s\" (0x%lx) has received a NET_WM_FULLSCREEN_MONITORS event", c->name, c->window);
+        // clientSetFullscreenMonitor (c, (gint) ev->data.l[0], (gint) ev->data.l[1],
+        //    (gint) ev->data.l[2], (gint) ev->data.l[3]);
+    }
+    else if ((ev->message_type == display_info->atoms[GTK_SHOW_WINDOW_MENU]) && (ev->format == 32))
+    {
+        logd("client \"%s\" (0x%lx) has received a GTK_SHOW_WINDOW_MENU event", c->name, c->window);
+        // show_window_menu (c, (gint) ev->data.l[1], (gint) ev->data.l[2], Button3, (Time) myDisplayGetCurrentTime (display_info), TRUE);
+    }
+}
 
-                system_tray = XCreateWindow(display_, root_,
-                    width_ - offset_right_in_statusbar - SYSTEM_TRAY_CAPACITY * system_tray_icon_width, 0,
-                    SYSTEM_TRAY_CAPACITY * system_tray_icon_width, system_tray_icon_width,
-                              0,
-                              CopyFromParent,
-                              InputOutput,
-                              CopyFromParent,
-                              CWBackPixel,
-                              &attributes);
+/* 根窗口（或找不到 Client 的窗口）上的 client message：MANAGER / WM_PROTOCOLS / 托盘 opcode */
+void WindowManager::processClientMessageForRoot(XClientMessageEvent *ev)
+{
+    ScreenInfo *screen_info;
+    screen_info = myDisplayGetScreenFromWindow (display_info, ev->window);
+    if (!screen_info)
+    {
+        return;
+    }
+
+    else if ((ev->message_type == display_info->atoms[MANAGER]) && (ev->format == 32))
+    {
+        Atom selection;
+
+        logd("window (0x%lx) has received a MANAGER event", ev->window);
+        selection = (Atom) ev->data.l[1];
+
+        if (myScreenCheckWMAtom (screen_info, selection))
+        {
+            logd("root has received a WM_Sn selection event");
+            display_info->quit = TRUE;
+        }
+    }
+    else if (ev->message_type == display_info->atoms[WM_PROTOCOLS])
+    {
+        if ((Atom) ev->data.l[0] == display_info->atoms[NET_WM_PING])
+        {
+            logd("root has received a NET_WM_PING (pong) event\n");
+            clientReceiveNetWMPong (screen_info, (guint32) ev->data.l[1]);
+        }
+    }
+    else if(ev->message_type == display_info->atoms[NET_SYSTEM_TRAY_OPCODE])
+    {
+        if(SYSTEM_TRAY_ENABLE && !system_tray){
+            XSetWindowAttributes attributes;
+            attributes.background_pixel = 0x80808080;
+
+            system_tray = XCreateWindow(display_, root_,
+                width_ - offset_right_in_statusbar - SYSTEM_TRAY_CAPACITY * system_tray_icon_width, 0,
+                SYSTEM_TRAY_CAPACITY * system_tray_icon_width, system_tray_icon_width,
+                          0,
+                          CopyFromParent,
+                          InputOutput,
+                          CopyFromParent,
+                          CWBackPixel,
+                          &attributes);
 //                system_tray = XCreateSimpleWindow(display_, root_,
 //                              WIDTH - 254 - SYSTEM_TRAY_CAPACITY * SYSTEM_TRAY_ICON_WIDTH, 0,
 //                              SYSTEM_TRAY_CAPACITY * SYSTEM_TRAY_ICON_WIDTH, SYSTEM_TRAY_ICON_WIDTH, 0, 0, 0);
-                MotifWmHints hints;
-                Atom motif_hints_atom = display_info->atoms[MOTIF_WM_HINTS];
-                hints.flags = MWM_HINTS_DECORATIONS;
-                hints.functions = 2;
-                hints.decorations = 0;
-                hints.input_mode = 0;
-                hints.status = 0;
-                XChangeProperty(display_, system_tray, motif_hints_atom, motif_hints_atom, 32,
-                                PropModeReplace, (unsigned char*)&hints, 5);
-                Atom prop_atom = display_info->atoms[NET_WM_WINDOW_TYPE];
-                Atom type_atom;
-                type_atom = _NET_WM_WINDOW_TYPE_TRAY;
-                XChangeProperty(display_, system_tray, prop_atom, XA_ATOM, 32,
-                                PropModeReplace, (unsigned char*)&type_atom, 1);
-                XMapWindow(display_, system_tray);
-                    Atom utf8_string = display_info->atoms[UTF8_STRING];
-                    Atom net_wm_name = display_info->atoms[NET_WM_NAME];
-                    XChangeProperty(display_, system_tray, net_wm_name, utf8_string, 8,
-                                    PropModeReplace, (unsigned char*)"x11_tray",
-                                    strlen("x11_tray"));
-            }
-            HandleSystemTrayClientMessage(screen_info, ev);
+            MotifWmHints hints;
+            Atom motif_hints_atom = display_info->atoms[MOTIF_WM_HINTS];
+            hints.flags = MWM_HINTS_DECORATIONS;
+            hints.functions = 2;
+            hints.decorations = 0;
+            hints.input_mode = 0;
+            hints.status = 0;
+            XChangeProperty(display_, system_tray, motif_hints_atom, motif_hints_atom, 32,
+                            PropModeReplace, (unsigned char*)&hints, 5);
+            Atom prop_atom = display_info->atoms[NET_WM_WINDOW_TYPE];
+            Atom type_atom;
+            type_atom = _NET_WM_WINDOW_TYPE_TRAY;
+            XChangeProperty(display_, system_tray, prop_atom, XA_ATOM, 32,
+                            PropModeReplace, (unsigned char*)&type_atom, 1);
+            XMapWindow(display_, system_tray);
+                Atom utf8_string = display_info->atoms[UTF8_STRING];
+                Atom net_wm_name = display_info->atoms[NET_WM_NAME];
+                XChangeProperty(display_, system_tray, net_wm_name, utf8_string, 8,
+                                PropModeReplace, (unsigned char*)"x11_tray",
+                                strlen("x11_tray"));
         }
+        HandleSystemTrayClientMessage(screen_info, ev);
     }
 }
 
@@ -1742,10 +1745,6 @@ void WindowManager::ReparentDockWindow(Window window)
 //    XWindowAttributes attrs;
 //    jobject bitmap = nullptr;
 //
-//    if (!XGetWindowAttributes(display_, target_window, &attrs)) {
-//        logd("Window does not exist or cannot be accessed");
-//        return bitmap;
-//    }
 //    Atom net_wm_icon = display_info->atoms[NET_WM_ICON];
 //    Atom actual_type;
 //    int actual_format;
@@ -1758,39 +1757,18 @@ void WindowManager::ReparentDockWindow(Window window)
 //                                    &actual_type, &actual_format,
 //                                    &nitems, &bytes_after, &data);
 //
-//    if (status == Success && data && nitems > 0) {
-//        logd("Found _NET_WM_ICON property, items: %lu", nitems);
-//        bitmap = CreateBitmapFromNetWmIcon(  data, nitems);
-//        XFree(data);
-//    }
-//    return bitmap;
-//}
 
 //jobject WindowManager::CreateBitmapFromPixmap(JNIEnv *env, Display *display, Pixmap pixmap) {
-//    if (pixmap == None) {
-//        return nullptr;
-//    }
 //
 //    XWindowAttributes pix_attrs;
-//    if (!XGetWindowAttributes(display, pixmap, &pix_attrs)) {
-//        logd("Failed to get pixmap attributes");
-//        return nullptr;
-//    }
 //
 //    // 获取 pixmap 数据
 //    XImage *image = XGetImage(display, pixmap, 0, 0,
 //                              pix_attrs.width, pix_attrs.height,
 //                              AllPlanes, ZPixmap);
 //
-//    if (!image) {
-//        logd("Failed to get image from pixmap");
-//        return nullptr;
-//    }
 //
 //    jobject bitmap = CreateBitmapFromXImage(env, image);
-//    XDestroyImage(image);
-//    return bitmap;
-//}
 
 // 从 XImage 创建 Bitmap
 //jobject WindowManager::CreateBitmapFromXImage(JNIEnv *env, XImage *image) {
@@ -1831,9 +1809,6 @@ void WindowManager::ReparentDockWindow(Window window)
 //}
 
 //uint32_t WindowManager::ConvertPixelToARGB(unsigned long pixel, int depth, int byte_order) {
-//    if (depth == 24 || depth == 32) {
-//        if (byte_order == LSBFirst) {
-//            return ((pixel & 0xFF000000) >> 24) |  // A
 //                   ((pixel & 0x00FF0000) >> 8)  |  // R
 //                   ((pixel & 0x0000FF00) << 8)  |  // G
 //                   ((pixel & 0x000000FF) << 24);   // B
@@ -1848,19 +1823,9 @@ void WindowManager::ReparentDockWindow(Window window)
 //}
 
 //jobject WindowManager::CreateBitmapFromNetWmIcon(unsigned char *data, unsigned long nitems)
-//{
-//    if (nitems < 2) {
-//        logd("Invalid _NET_WM_ICON data");
-//        return nullptr;
-//    }
 //    unsigned long *long_data = (unsigned long *)data;
 //    int width = (int)long_data[0];
 //    int height = (int)long_data[1];
-//    if (nitems < (unsigned long)(2 + width * height)) {
-//        logd("Incomplete _NET_WM_ICON data");
-//        return nullptr;
-//    }
-//    logd("Creating bitmap from _NET_WM_ICON: %dx%d", width, height);
 //    jclass bitmap_class = GlobalEnv->FindClass("android/graphics/Bitmap");
 //    jmethodID create_bitmap = GlobalEnv->GetStaticMethodID(bitmap_class,
 //                                                           "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
@@ -1886,119 +1851,7 @@ void WindowManager::ReparentDockWindow(Window window)
 //                        ((pixel & 0x0000FF00) << 8)  |  // G
 //                        ((pixel & 0x000000FF) << 24);   // B
 //                dest[y * width + x] = android_pixel;
-//            }
-//        }
-//        AndroidBitmap_unlockPixels(GlobalEnv, bitmap);
-//    }
-//    return bitmap;
-//}
 
-void WindowManager::HandleClientMessage(XEvent e)
-{
-    //    logd("HandleClientMessage ---------------------------------type:%s", XGetAtomName(display_, e.xclient.message_type));
-    int wm_action = WINDOW_ACTION_UNDEFINED;
-    if (e.xclient.message_type == XInternAtom(display_, "WM_CHANGE_STATE", False))
-    {
-        long target_state = e.xclient.data.l[0];
-        if (target_state == NormalState)
-        {
-            wm_action = WINDOW_ACTION_MINIMIZE_REMOVE;
-            //            logd("HandleClientMessage WM_CHANGE_STATE: Restore window to normal state.\n");
-        }
-        else if (target_state == IconicState)
-        {
-            wm_action = WINDOW_ACTION_MINIMIZE;
-            //            logd("HandleClientMessage WM_CHANGE_STATE: Minimize (iconify) window.\n");
-        }
-        else
-        {
-            //            logd("HandleClientMessage WM_CHANGE_STATE with unknown state: %ld\n", target_state);
-        }
-    }
-    else if (e.xclient.message_type == XInternAtom(display_, "WM_PROTOCOLS", False))
-    {
-        Atom wm_delete_window = XInternAtom(display_, "WM_DELETE_WINDOW", False);
-        wm_action = WINDOW_ACTION_DELETE;
-        if (e.xclient.data.l[0] == wm_delete_window)
-        {
-            //            logd("HandleClientMessage WM_PROTOCOLS: Window close request.\n");
-        }
-        else
-        {
-            //            logd("HandleClientMessage WM_PROTOCOLS with unknown protocol.\n");
-        }
-    }
-    else if (e.xclient.message_type == XInternAtom(display_, "_NET_WM_STATE", False))
-    {
-        long action = e.xclient.data.l[0];
-        long state1 = e.xclient.data.l[1];
-        long state2 = e.xclient.data.l[2];
-        if (action == _NET_WM_STATE_ADD)
-        {
-            if (state1 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_VERT", False) ||
-                state2 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_VERT", False))
-            {
-                //                logd("HandleClientMessage Maximize Vertically requested.\n");
-                wm_action |= WINDOW_ACTION_MAXIMIZED_VERT;
-            }
-            if (state1 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_HORZ", False) ||
-                state2 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_HORZ", False))
-            {
-                //                logd("HandleClientMessage Maximize Horizontally requested.\n");
-                wm_action |= WINDOW_ACTION_MAXIMIZED_HORZ;
-            }
-            if (wm_action == WINDOW_ACTION_MAXIMIZED_HORZ + WINDOW_ACTION_MAXIMIZED_VERT)
-            {
-                wm_action = WINDOW_ACTION_MAXIMIZED;
-            }
-            if (state1 == XInternAtom(display_, "_NET_WM_STATE_HIDDEN", False) ||
-                state2 == XInternAtom(display_, "_NET_WM_STATE_HIDDEN", False))
-            {
-                //                logd("HandleClientMessage Minimize requested.\n");
-            }
-        }
-        else if (action == _NET_WM_STATE_REMOVE)
-        {
-            if (state1 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_VERT", False) ||
-                state2 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_VERT", False))
-            {
-                //                logd("HandleClientMessage Maximize Vertically removed.\n");
-                wm_action |= WINDOW_ACTION_MAXIMIZED_VERT;
-            }
-            if (state1 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_HORZ", False) ||
-                state2 == XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_HORZ", False))
-            {
-                //                logd("HandleClientMessage Maximize Horizontally removed.\n");
-                wm_action |= WINDOW_ACTION_MAXIMIZED_HORZ;
-            }
-            if (wm_action == WINDOW_ACTION_MAXIMIZED_HORZ + WINDOW_ACTION_MAXIMIZED_VERT)
-            {
-                wm_action = WINDOW_ACTION_MAXIMIZED_REMOVE;
-            }
-            //            logd("HandleClientMessage Remove state1:%s state2:%s", XGetAtomName(display_, state1),  XGetAtomName(display_, state2));
-        }
-        else if (action == _NET_WM_STATE_TOGGLE)
-        {
-            //            logd("HandleClientMessage Toggle state1:%s state2:%s", XGetAtomName(display_, state1),  XGetAtomName(display_, state2));
-        }
-        if (wm_action == WINDOW_ACTION_MAXIMIZED)
-        {
-        }
-        else if (wm_action == WINDOW_ACTION_MAXIMIZED_REMOVE)
-        {
-        }
-    }
-    else if (e.xclient.message_type == display_info->atoms[NET_ACTIVE_WINDOW])
-    {
-        Window active_window = e.xclient.data.l[0];
-        //        logd("HandleClientMessage w1:%lx w2:%s w3:%lx", e.xclient.data.l[0], XGetAtomName(display_, e.xclient.data.l[1] ), e.xclient.data.l[2]);
-    }
-    //    logd("HandleClientMessage final wm_action:%d window:%lx", wm_action, e.xclient.window);
-    logd("fullscreen_debug HandleClientMessage window:0x%lx wm_action:%d", e.xclient.window, wm_action);
-    jmethodID method = GlobalEnv->GetStaticMethodID(staticClass,
-                                                    "updateWmStateClient", "(IJ)V");
-    GlobalEnv->CallStaticVoidMethod(staticClass, method, wm_action, e.xclient.window);
-}
 
 void WindowManager::setWindowType(Window window, Atom type)
 {

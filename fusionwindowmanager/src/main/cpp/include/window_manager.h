@@ -272,9 +272,15 @@ private:
 
     void UpdateXserverCliptext(const char *data);
 
-    void HandleClientMessage(XEvent event);
-
     void ProcessClientMessage(XEvent event);
+
+    // ProcessClientMessage 的两条分支：消息挂在普通客户端窗口上 vs 根窗口/非客户端窗口上。
+    // 拆开是因为两者用的数据源不同（Client* vs ScreenInfo*），逻辑也完全不重叠。
+    void processClientMessageForClient(Client *c, XClientMessageEvent *ev);
+    void processClientMessageForRoot(XClientMessageEvent *ev);
+
+    // OnPropertyNotify 里唯一一段体量较大的分支（WM_HINTS 重读 + input 标志同步）
+    void handleWmHintsNotify(Client *c);
 
     int setMaximizedState(Window window, Bool maximized);
 
