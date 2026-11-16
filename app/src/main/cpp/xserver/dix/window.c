@@ -137,6 +137,8 @@ Equipment Corporation.
 #include <android/log.h>
 
 void android_unmap_window(Window window);
+/* 窗口真正 map（不是收到 MapRequest）时补建 Android 宿主，见 lorie/android.c */
+void android_map_window(Window window);
 
 #define PRINT_LOG 0
 #define log(...) if(PRINT_LOG){ __android_log_print(ANDROID_LOG_DEBUG, "native_window", __VA_ARGS__);}              \
@@ -2724,6 +2726,11 @@ MapWindow(WindowPtr pWin, ClientPtr client)
         (*pScreen->WindowExposures) (pWin, &temp);
         RegionUninit(&temp);
     }
+
+    /* 到这里窗口才真的 map 了（MapRequest 只是请求）。宿主如果因为
+     * "frame 先 map、客户端后 map" 被推迟，就在这里补建：窗口被 unmap 掉
+     * 之前都没走到这里的话，宿主一个都不会建，也就不会闪。 */
+    android_map_window(pWin->drawable.id);
 
     return Success;
 }

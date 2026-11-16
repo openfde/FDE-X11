@@ -379,8 +379,17 @@ public class MainActivity extends Activity {
         if (TextUtils.isEmpty(label)) {
             label = "X11 Window";
         }
-        setTaskDescription(new ActivityManager.TaskDescription("FDE::TITLE::"+ label));
-        FLog.a(TAG, "applyInitialTaskDescription: " + label);
+        // 注意：TaskDescription(label) 这个构造函数会把 icon 置成 null，
+        // 而本方法在 initXParams() 之后调用（initXParams 里已经用 mProperty.getIcon()
+        // 设过一次带图标的描述）。如果这里只传 label，就会把刚设好的窗口图标清掉——
+        // 表现就是"标题正常、图标不显示"。所以有图标时必须一起带上。
+        Bitmap icon = (mProperty != null) ? mProperty.getIcon() : null;
+        if (icon != null) {
+            setTaskDescription(new ActivityManager.TaskDescription("FDE::TITLE::" + label, icon, 0));
+        } else {
+            setTaskDescription(new ActivityManager.TaskDescription("FDE::TITLE::" + label));
+        }
+        FLog.a(TAG, "applyInitialTaskDescription: " + label + " icon:" + (icon != null));
     }
 
     /**
@@ -461,9 +470,14 @@ public class MainActivity extends Activity {
             if(event.getAction() == MotionEvent.ACTION_HOVER_EXIT ){
                 lastHoverExitTime = System.currentTimeMillis();
                 MainActivity.this.handler.postDelayed(() -> {
-                    if(mXserviceWrapper != null && lastHoverExitTime != 0){
-                        mXserviceWrapper.sendMouseEvent(-5, -5,
-                                InputStub.BUTTON_UNDEFINED, false, false, 0);
+                    if(lastHoverExitTime != 0){
+                        // 精确地把 X 指针挪到本窗口外侧，让 X 自己算 LeaveNotify。
+                        // 原来发 (-5,-5) 会被 X 夹到 (0,0)：如果 (0,0) 仍落在本窗口里就不算离开。
+                        FLog.a("input", getWindowId(), "hoverExit -> notifyPointerLeave");
+                        LorieView view = getLorieView();
+                        if (view != null) {
+                            view.notifyPointerLeave(getWindowId());
+                        }
                     }
                     lastHoverExitTime = 0;
                 }, 5);
@@ -685,6 +699,14 @@ public class MainActivity extends Activity {
             if(mInputHandler != null){
 //                mInputHandler.mouseClick();
             }
+            // 失焦：X 侧不知道这个窗口已经不在了，补一次 leave + FocusOut。
+            // 不补的话 hover/tooltip 卡住、插入符继续闪、模态框不收尾、incremental selection 不结束。
+            FLog.a("lifecycle", getWindowId(), "focus lost -> leave + FocusOut");
+            LorieView view = getLorieView();
+            if (view != null) {
+                view.notifyPointerLeave(getWindowId());
+                view.notifyFocusLost();
+            }
         }
     }
 
@@ -718,6 +740,14 @@ public class MainActivity extends Activity {
     public void onPause() {
         super.onPause();
         FLog.a("lifecycle", getWindowId(), "onPause");
+        // 窗口被切到后台：Android 不会再给这个窗口任何指针/焦点事件，
+        // 主动补一次 leave + FocusOut，避免 X 侧状态停在"还在前台"。
+        FLog.a("lifecycle", getWindowId(), "pause -> leave + FocusOut");
+        LorieView view = getLorieView();
+        if (view != null) {
+            view.notifyPointerLeave(getWindowId());
+            view.notifyFocusLost();
+        }
     }
 
     @Override

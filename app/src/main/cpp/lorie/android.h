@@ -90,7 +90,12 @@ typedef enum {
     EVENT_KEY,
     EVENT_UNICODE,
     EVENT_CLIPBOARD_SYNC,
-    EVENT_CLIPBOARD_TEXT
+    EVENT_CLIPBOARD_TEXT,
+    /* 指针离开宿主窗口（Android 侧窗口边界 / 失焦）：让 X 侧补一次真实的 leave，
+       否则 X 认为指针还停在这个窗口里，hover / tooltip / 光标的窗口态都会卡住 */
+    EVENT_POINTER_LEAVE,
+    /* 宿主窗口失去焦点：把 X 输入焦点放回 PointerRoot，客户端才会收到 FocusOut */
+    EVENT_FOCUS_LOST
 } eventType;
 typedef union {
     uint8_t type;
@@ -124,6 +129,13 @@ typedef union {
         uint8_t t;
         const char *text;
     } cliptext;
+    struct {
+        uint8_t t;
+        uint32_t window;
+    } pointerLeave;
+    struct {
+        uint8_t t;
+    } focusLost;
 } lorieEvent;
 
 #define TYPE_WINDOW     1 << 0
@@ -163,6 +175,10 @@ void lorieKeysymKeyboardEvent(KeySym keysym, int down);
 
 void android_create_or_map_window(WindAttribute attribute,
                                   WindProperty prop, Window taskTo, bool inbound, bool create);
+
+/* 窗口真正被 map 时由 dix/MapWindow 调用：如果这个窗口在"待建宿主表"里，
+ * 现在才把 Android 宿主建出来（见 android.c 里 pending_hosts 的注释）。 */
+void android_map_window(Window window);
 
 void android_create_view(Widget widget, WindProperty aProperty, Window taskTo, bool inbound);
 

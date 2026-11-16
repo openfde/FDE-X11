@@ -37,7 +37,13 @@ interface ICmdEntryInterface {
 
     void sendClipFile(String file);
 
-    void sendMouseEvent(float x, float y, int whichButton, boolean buttonDown, boolean relative, int index);
+    // 指针事件是高频调用（launcher 每个 hover/move 都会发一次），而且调用方在 UI 线程上：
+    // 以前是同步 Binder，xserver 进程一慢/一崩，调用方就卡在 transact 里，5 秒后就是
+    // "Input dispatching timed out ... Waited 5000ms for MotionEvent" 的 ANR
+    // （2026-11-16 09:14 的 bugreport 里，launcher3 主线程正是卡在
+    //  Launcher.shouldTouchXserver -> ICmdEntryInterface$Stub$Proxy.sendMouseEvent）。
+    // 指针事件本来就不需要回执，改成 oneway：同一 binder 节点内仍然保序（按下/抬起不会乱序）。
+    oneway void sendMouseEvent(float x, float y, int whichButton, boolean buttonDown, boolean relative, int index);
 
     void registerActivityCallback(long window, IActivityCallback callback);
 

@@ -268,6 +268,28 @@ public final class WindowRolePolicy {
             // 需要键盘的（账号登录这种 UTILITY + input=true）必须是 Task：
             // 浮层宿主是 FLAG_NOT_FOCUSABLE，做成浮层就"能看不能打字"。
             // 不需要键盘的菜单/提示/工具条才是挂在父窗上的浮层。
+            //
+            // 但"input 为真"必须区分**显式**声明：ICCCM 规定没有 WM_HINTS 时 input 默认
+            // True，Qt 更是给每个窗口都写 input=1。只看值会把 kylin-software-center 这类
+            // 工具面板全判成 Task，在 Android 侧变成独立 Activity（闪一下、坐标对不上）。
+            // 所以只有 WM_HINTS 真的存在且 InputHint=1 才当作"要键盘"。
+            boolean explicitInputTrue = (f.present & WindowFacts.PRESENT_ICCCM_WM_HINTS) != 0
+                    && !f.flag(WindowFacts.FLAG_INPUT_FALSE);
+            // 应用自己声明了 SKIP_TASKBAR（"我不是任务"）的辅助窗口 → 浮层。
+            // 带 WM_TRANSIENT_FOR 的是挂在父窗口上的工具面板（kylin-software-center 的
+            // 320x416 就属这类：SKIP_TASKBAR + transient，虽然 input 显式是 True ——
+            // Qt 对所有窗口都写 input=1，所以 input 不能单独当"要键盘"的证据）；
+            // 不带 transient 且显式要键盘的才留给 Task（WPS 登录框就是这种）。
+            boolean transientWindow = f.transientFor != 0;
+            if (f.flag(WindowFacts.FLAG_SKIP_TASKBAR)
+                    && (transientWindow || !explicitInputTrue)) {
+                return new WindowRole(WindowRole.Identity.OVERLAY,
+                        containmentFor(f, parent),
+                        WindowRole.Decoration.NONE,
+                        false,
+                        "ewmh:auxiliary-type=" + f.typeCode + "+skip-taskbar"
+                                + (transientWindow ? "+transient" : ""));
+            }
             if (!f.flag(WindowFacts.FLAG_INPUT_FALSE)) {
                 return new WindowRole(WindowRole.Identity.TASK,
                         WindowRole.Containment.FREE,

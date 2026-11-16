@@ -215,9 +215,14 @@ static void android_destroy_window_damage(WindAttribute *attr) {
     }
 }
 
+/* 待建宿主表（表结构定义在文件后面，见 pending_hosts）：
+ * 窗口在宿主建出来之前就被 unmap / destroy 时，把待建记录连同属性一起丢掉。 */
+static void pending_host_discard(Window window);
+
 void android_destroy_window(Window window) {
     logd( "android_destroy_window %x", window);
     _surface_log_traversal_window(sfWraper);
+    pending_host_discard(window);
     WindAttribute attribute = {0};
     if(_surface_count_window_in_type(sfWraper, window, TYPE_ANY, &attribute))
     {
@@ -257,6 +262,9 @@ void android_destroy_window(Window window) {
 void android_unmap_window(Window window) {
     logd( "%x", window);
     _surface_log_traversal_window(sfWraper);
+    /* 还没建宿主就被 unmap：探测窗（建出来探一下尺寸、马上丢掉）到这一步就结束，
+     * 把待建记录连同它的属性一起丢掉，别留下一个永远等不到 map 的表项。 */
+    pending_host_discard(window);
     WindAttribute attribute = {0};
     if(_surface_count_window_in_type(sfWraper, window, TYPE_ANY, &attribute))
     {
@@ -537,6 +545,32 @@ static bool window_hints_input_false(WindowPtr pWin) {
     return false;
 }
 
+/* WM_HINTS 里是否**显式**声明了 input=true。
+ *
+ * 为什么需要区分"显式"：ICCCM 规定没有 WM_HINTS 时 input 默认 True，而 Qt 会给每个窗口
+ * 都写 input=1。只看"input 为真"会把所有工具面板都判成需要键盘的独立窗口。
+ * 只有真的写了 InputHint 且值为 1，才算客户端明确要求键盘。 */
+static bool window_hints_input_explicit_true(WindowPtr pWin) {
+    PropertyPtr pHints = NULL;
+    if (property_lookup_string(&pHints, pWin, "WM_HINTS") && pHints && pHints->data
+        && pHints->format == 32 && pHints->size >= 2) {
+        CARD32 *v = (CARD32 *) pHints->data;
+        return (v[0] & (1u << 0)) && v[1] != 0;
+    }
+    return false;
+}
+
+/* 这个窗口有没有 WM_TRANSIENT_FOR：有就说明它是挂在父窗口上的附属窗口
+ * （工具面板、菜单、对话框），不是独立任务。 */
+static bool window_has_transient(WindowPtr pWin) {
+    PropertyPtr p = NULL;
+    if (property_lookup_string(&p, pWin, WINDWO_TRANSIENT_FOR) && p && p->data
+        && p->format == 32 && p->size >= 1) {
+        return ((Window *) p->data)[0] != None;
+    }
+    return false;
+}
+
 static bool window_is_popup_like(WindowPtr pWin) {
     bool kdeOverride = false;
     bool utility = false;
@@ -580,6 +614,24 @@ static bool window_is_popup_like(WindowPtr pWin) {
     if (utility && inputFalse) {
         return true;
     }
+    /* UTILITY + SKIP_TASKBAR：应用自己说了"我不是任务"。带 WM_TRANSIENT_FOR 的是挂在
+     * 父窗口上的工具面板（kylin-software-center 的 320x416 就是这种，虽然 input 显式是
+     * True —— Qt 对所有窗口都这么写），必须按浮层处理；不带 transient 的才留给独立窗口
+     * （WPS 登录框：UTILITY + input=true，但没有 SKIP_TASKBAR）。
+     * 以前要求尺寸 <= 320x120，320x416 的面板正好被挡在外面，结果建了个独立 Activity：
+     * 闪一下就走、坐标也对不上。 */
+    if (utility && skipTaskbar
+        && (window_has_transient(pWin) || !window_hints_input_explicit_true(pWin))) {
+        logd("popup_like hit window:%lx transient:%d", pWin->drawable.id,
+             window_has_transient(pWin));
+        return true;
+    }
+    // 诊断：重定向那一刻这些因子各是什么值。属性通常在 CreateNotify 之后才设，
+    // 如果这里 skipTaskbar/transient 都是 0、而事后的 xprop 能看到，就说明
+    // "属性还没就绪就判了宿主"，需要等属性到了再重判一次。
+    logd("popup_like miss window:%lx utility:%d skipTaskbar:%d kde:%d transient:%d inputFalse:%d",
+         pWin->drawable.id, utility, skipTaskbar, kdeOverride,
+         window_has_transient(pWin), inputFalse);
     // KDE override + SKIP_TASKBAR：不参与任务管理的弹层（WPS 的下拉面板）。
     // 不看 input —— 这类面板 input 常常是 TRUE，但做成独立窗口交互就变味了。
     if (kdeOverride && skipTaskbar) {
@@ -615,6 +667,103 @@ static jmethodID cache_static_method(JNIEnv *env, jclass cls, jmethodID *cache,
     return *cache;
 }
 
+/* ---------------------------------------------------------------------------
+ * 待建宿主表（deferred host）
+ *
+ * android_redirect_window() 的调用点是 WM 收到 MapNotify 后对 frame 调
+ * NameWindowPixmap，这一刻 frame 已经 map 了，但它的客户端子窗口不一定：
+ * WM 重新 reparent 时先把客户端 unmap、随后再 map。以前在这里立刻建宿主，
+ * 就会出现"宿主先出现、紧接着被客户端的 unmap 拆掉"——肉眼就是"闪一下"。
+ * 现在这里只登记 (frame, client, attr)，等客户端真正 map 的时候
+ * （dix MapWindow → android_map_window）再建；在那之前就被 unmap 掉的窗口
+ * 直接从表里丢弃，一个空宿主都不会出现。
+ *
+ * 表项持有 WindAttribute 的拷贝（含深拷贝的字符串），所以丢弃时必须
+ * property_cleanup()。容量很小：同一时刻最多只有几个窗口处在
+ * "frame 已 map / client 还没 map"这个几毫秒的窗口期里。
+ * --------------------------------------------------------------------------- */
+#define PENDING_HOST_MAX 8
+
+typedef struct {
+    Window frame;
+    Window client;
+    WindAttribute attr;
+    int used;
+} PendingHost;
+
+static PendingHost pending_hosts[PENDING_HOST_MAX];
+
+static void pending_host_release(PendingHost *p) {
+    if (!p) return;
+    property_cleanup(&p->attr.prop);
+    memset(p, 0, sizeof(*p));
+}
+
+static PendingHost *pending_host_find(Window window) {
+    if (window == None) return NULL;
+    for (int i = 0; i < PENDING_HOST_MAX; i++) {
+        if (pending_hosts[i].used
+            && (pending_hosts[i].frame == window || pending_hosts[i].client == window)) {
+            return &pending_hosts[i];
+        }
+    }
+    return NULL;
+}
+
+/* 登记一个待建宿主；表满时退回旧行为（立刻建），保证窗口不会永远不显示 */
+static void pending_host_admit(WindAttribute *attr, Window frame, Window client) {
+    if (!attr) {
+        return;
+    }
+    PendingHost *slot = NULL;
+    for (int i = 0; i < PENDING_HOST_MAX; i++) {
+        if (!pending_hosts[i].used) {
+            slot = &pending_hosts[i];
+            break;
+        }
+    }
+    if (!slot) {
+        loge("pending host table full, create window:%lx now", frame);
+        android_create_or_map_window(*attr, attr->prop, 0, false, true);
+        return;
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->frame = frame;
+    slot->client = client;
+    /* 结构体浅拷贝后把字符串重新深拷贝一份：attr 归调用方（surface manager 也保存了一份） */
+    slot->attr = *attr;
+    memset(&slot->attr.prop, 0, sizeof(WindProperty));
+    property_win_copy(&slot->attr.prop, &attr->prop);
+    slot->used = 1;
+    logd("pending host frame:%lx client:%lx", frame, client);
+}
+
+/* 窗口在宿主建出来之前就没了：丢掉待建记录（否则属性字符串会一直挂着，
+ * 而且下一次 map 会拿一个已经失效的 pWin 去建宿主）。 */
+static void pending_host_discard(Window window) {
+    PendingHost *p = pending_host_find(window);
+    if (!p) return;
+    logd("drop pending host frame:%lx client:%lx (gone before map)", p->frame, p->client);
+    pending_host_release(p);
+}
+
+/* 窗口真正 map 了：如果它在待建表里，现在把宿主建出来 */
+void android_map_window(Window window) {
+    PendingHost *p = pending_host_find(window);
+    if (!p) {
+        return;
+    }
+    WindAttribute attr = p->attr;
+    Window frame = p->frame;
+    Window client = p->client;
+    /* 记录已从表里摘掉，attr 的字符串所有权转到局部变量 */
+    memset(&p->attr.prop, 0, sizeof(WindProperty));
+    p->used = 0;
+    logd("android_map_window %lx -> create host frame:%lx client:%lx", window, frame, client);
+    android_create_or_map_window(attr, attr.prop, 0, false, true);
+    property_cleanup(&attr.prop);
+}
+
 /* Xserver 的静态入口 */
 static jmethodID m_xserverMapWindow;
 static jmethodID m_updateWindowAttribute;
@@ -634,6 +783,10 @@ void android_redirect_window(WindowPtr pWin) {
     //already redirect to android
     if(_surface_count_window_any(sfWraper, pWin->drawable.id)){
         loge( "already redirect_window window:%lx", pWin->drawable.id)
+        /* 兜底：WM 会在 frame 和 client 各自 MapNotify 时各 NameWindowPixmap 一次。
+         * 如果宿主的创建还在待建表里（客户端那次 MapWindow 没等到），第二次进到这里
+         * 就把它补建出来，避免窗口一直不显示。没有待建记录时什么都不做。 */
+        android_map_window(pWin->drawable.id);
         WindAttribute *attr = _surface_find_window(sfWraper, pWin->drawable.id);
         JNIEnv *JavaEnv = GetJavaEnv();
         if (JavaEnv && JavaCmdEntryPointClass) {
@@ -668,10 +821,28 @@ void android_redirect_window(WindowPtr pWin) {
             return;
         }
         WindAttribute *attr = android_create_attr(pWin, p);
-        attr->android_component = ANDROID_COMPONENT_ACTIVITY;
+        /* 宿主类型之前在这里写死成 ACTIVITY，于是"工具面板类"窗口（UTILITY /
+         * 菜单类 / transient + SKIP_TASKBAR）也被建成了独立 Activity：闪一下就走、
+         * 坐标也对不上。判定必须用客户端子窗口 p —— 类型/状态/transient 这些属性
+         * 都在客户端窗口上，frame 上一个都没有。 */
+        if (window_is_popup_like(p)) {
+            attr->android_component = ANDROID_COMPONENT_VIEW;
+            logd("android_frame %lx: client %lx popup-like -> VIEW", pWin->drawable.id,
+                 p->drawable.id);
+        } else {
+            attr->android_component = ANDROID_COMPONENT_ACTIVITY;
+        }
         _surface_redirect_window(sfWraper, pWin->drawable.id, attr, attr->prop.window_type);
         android_register_window_damage(pWin, pWin->drawable.id);
-        android_create_or_map_window(*attr, attr->prop, 0, false, true);
+        /* 宿主推迟到客户端窗口真正 map 时再建（见 pending_hosts 的注释）：
+         * 这时 frame 刚被 WM map 出来，客户端子窗口往往还处在"reparent 后还没 map"
+         * 的那几毫秒里，先建宿主就会被紧接着的 UnmapNotify 拆掉，肉眼看到一闪。 */
+        pending_host_admit(attr, pWin->drawable.id, p->drawable.id);
+        /* WM 有可能先 map 客户端、再 map frame；那种顺序下不会再有一次 MapNotify，
+         * 这里按"已经 mapped"补建一次。 */
+        if (p->mapped) {
+            android_map_window(p->drawable.id);
+        }
         return;
     }
 
@@ -967,6 +1138,9 @@ void property_update_android(WindowPtr pWin, Atom prop, ClientPtr client) {
     WindAttribute attribute = {0};
     if (!_surface_count_window_in_type(sfWraper, pWin->drawable.id,
                                        TYPE_WINDOW, &attribute)) {
+        /* 这里直接 return 是图标/窗口类型不更新的常见原因：属性多半设在 client 窗口上，
+         * 而 sfWraper 里登记的是 frame。日志里能看到到底哪个 XID 没登记。 */
+        logd("property_update_android win:%lx not hosted, skip", pWin->drawable.id);
         return;
     }
     CHECK_WITH_PROP;
@@ -974,6 +1148,7 @@ void property_update_android(WindowPtr pWin, Atom prop, ClientPtr client) {
     if (prop_name == NULL) {
         return;
     }
+    logd("property_update_android win:%lx prop:%s hosted", pWin->drawable.id, prop_name);
     if (STRING_EQUAL(prop_name, WINDOW_ICON)) {
         loge("window:%lx name:%s", pWin->drawable.id, NameForAtom(prop))
         PropertyPtr pProp;
@@ -1032,6 +1207,7 @@ void android_icon_update(int *data, int width, int height, long window) {
     }
     (*env)->CallStaticVoidMethod(env, JavaCmdEntryPointClass, mid, javaData, width, height, window);
     (*env)->DeleteLocalRef(env, javaData);
+    logd("android_icon_update window:%lx %dx%d -> createBitmapFromNative", window, width, height);
 }
 
 bool util_check_bounds(int x, int y, int w, int h, int x1, int y1, int w1, int h1) {
@@ -1194,7 +1370,17 @@ void android_create_or_map_window(WindAttribute attribute, WindProperty prop, Wi
         int height = attribute.pWin->drawable.height;
         int index = attribute.index;
         WindowPtr windowPtr = attribute.pWin;
-//        Window window = attribute.window;
+        /* isActivity 必须和 native 侧已经判好的宿主种类一致：它决定 Java 是启动一个
+         * 独立 Activity 任务（有桌面窗口、进 dock、要 100~200ms 才画出来）还是挂一个
+         * 浮层 View。以前这里写死 true，于是 android_frame 分支判成 VIEW 的窗口
+         * （软件商店的 320x416 加载面板）在 Java 侧照样又开了一个任务：
+         * winrole 日志里 actual=ACTIVITY_NODECOR 而 policy=OVERLAY/IN_PARENT，
+         * 就是这条分裂。宿主随后被 unmap 收掉时又按 VIEW 走 destroy_view，
+         * 任务没人收尾，于是"闪一下 + 留一个空任务"。
+         * SYSTRAY 例外：宿主仍是 View，但 Java 侧要靠 isActivity=true 才能进
+         * X_START_SYSTRAY 分支，不能按浮层处理。 */
+        Bool isActivity = (attribute.android_component == ANDROID_COMPONENT_ACTIVITY)
+                          || attribute.override_window_type == _WM_WINDOW_TYPE_SYSTRAY;
         jmethodID method = cache_static_method(JavaEnv, JavaCmdEntryPointClass, &m_startOrUpdateWindow,
                                                "startOrUpdateWindow",
                                                "(JJJILjava/lang/String;Ljava/lang/String;IIIIIJJJIILandroid/graphics/Bitmap;ZIZJZ)V");
@@ -1205,7 +1391,7 @@ void android_create_or_map_window(WindAttribute attribute, WindProperty prop, Wi
                                          (long) windowPtr, (long) aid, (long) taskTo,
                                          prop.support_wm_delete, prop.support_motif,
                                          prop.icon ? prop.icon : NULL, inbound, clientNum,
-                                         true, (long) attribute.child, create);
+                                         isActivity, (long) attribute.child, create);
 //        free(prop.net_wm_name);
 //        free(prop.wm_class);
 //        free(prop.wm_name);
@@ -1520,6 +1706,150 @@ Java_com_fde_x11_Xserver_windowChanged(JNIEnv *env, unused jobject cls, jobject 
     QueueWorkProc(lorieChangeWindow, NULL, res);
 }
 
+/* 最近一次绝对指针位置：只服务日志（leave 时能看出"从哪挪到哪"），-1 表示还没收到过 */
+static int lorie_last_pointer_x = -1;
+static int lorie_last_pointer_y = -1;
+
+/* 指针设备是否就绪。
+ *
+ * InitInput() 之前 lorieMouse / lorieMouseRelative 还是 NULL（BSS），而 Java 侧的
+ * Xserver.sendMouseEvent 是 Binder 线程**直接**调进来的：装完包重启、桌面刚重连的
+ * 头几秒里点一下就能命中。QueuePointerEvents(NULL, ...) 会一路走到
+ * GetPointerEvents() 里读 pDev->enabled（= [NULL + 0x44]），xserver 进程直接
+ * SIGSEGV —— 2026-11-13 18:59 那个 tombstone 就是它
+ * （fault addr 0x44、GetPointerEvents+144、Java_..._sendMouseEvent+708）。
+ *
+ * 设备没就绪就把这次输入丢掉：这条链路本来就是"尽力送达"，而且设备都没有的时候
+ * 根本还没有可以点的 X 窗口。注意这只防 NULL；Binder 线程和 X server 主线程
+ * 并发改 InputEventList 的老问题还在，见 docs/window-host-handoff.md 第六节。 */
+static inline bool loriePointerDeviceReady(void) {
+    return lorieMouse != NULL && lorieMouseRelative != NULL;
+}
+
+/* 窗口在屏幕上的绝对矩形。
+ * 注意：WindAttribute 的 offset_x/offset_y 是"内容相对 frame"的偏移（含标题栏高度），
+ * 不是屏幕坐标；drawable.x/y 又只是相对父窗口。所以要沿着 parent 链累加到 root。 */
+static void lorieWindowAbsRect(WindowPtr pWin, int *x, int *y, int *w, int *h) {
+    WindowPtr p = pWin;
+    int ax = 0, ay = 0;
+
+    *w = pWin->drawable.width;
+    *h = pWin->drawable.height;
+    while (p != NULL) {
+        ax += p->drawable.x;
+        ay += p->drawable.y;
+        if (p->parent == NULL || p->parent->parent == NULL) {
+            break;              /* 已经到了 root 的直接子窗口 */
+        }
+        p = p->parent;
+    }
+    *x = ax;
+    *y = ay;
+}
+
+/* 指针离开宿主窗口：把 X 指针挪到窗口外侧 2px，让 X server 自己算出 LeaveNotify。
+ *
+ * 为什么要这样：X 的指针是服务端状态，Enter/Leave、hover、tooltip、光标形状全依赖
+ * "server 知道指针在哪"。Android 只在应用自己的窗口里给事件，指针移到别的窗口/桌面后
+ * 应用就收不到了，X 的指针会停在最后位置，窗口一直"被 hover"。
+ * 挪到窗口外是最接近原生 X 的补偿方式（相当于指针真的移出去了）。
+ * 全屏窗口没有外侧点，直接放弃：那种情况下窗口被 Android UI 盖住，hover 状态不可见。 */
+static void loriePointerLeaveWindow(Window window) {
+    WindAttribute *attr;
+    ValuatorMask mask;
+    int sw, sh;
+    int x0, y0, w, h;
+    int px = -1, py = -1;
+
+    if (window == None || !_surface_count_window(sfWraper, window)) {
+        logd("pointerLeave window:%lx not hosted, ignore", window);
+        return;
+    }
+    attr = _surface_find_window(sfWraper, window);
+    if (!attr) {
+        return;
+    }
+
+    sw = pScreenPtr->GetScreenPixmap(pScreenPtr)->drawable.width;
+    sh = pScreenPtr->GetScreenPixmap(pScreenPtr)->drawable.height;
+    if (attr->pWin == NULL) {
+        logd("pointerLeave window:%lx no pWin, ignore", window);
+        return;
+    }
+    lorieWindowAbsRect(attr->pWin, &x0, &y0, &w, &h);
+
+    /* 从四条边里挑离当前指针最近、且落在屏幕内的外侧点：
+     * 这样 Enter 会落到指针本来就要去的那个方向上的窗口，比较像真实移动。 */
+    {
+        int cx = (lorie_last_pointer_x >= 0) ? lorie_last_pointer_x : x0 + w / 2;
+        int cy = (lorie_last_pointer_y >= 0) ? lorie_last_pointer_y : y0 + h / 2;
+        int best = -1;
+        int cand[4][2] = {
+            {x0 - 2,     cy},            /* 左 */
+            {x0 + w + 2, cy},            /* 右 */
+            {cx,         y0 - 2},        /* 上 */
+            {cx,         y0 + h + 2},    /* 下 */
+        };
+        for (int i = 0; i < 4; i++) {
+            int qx = cand[i][0], qy = cand[i][1];
+            int dx, dy, dist;
+            if (qx < 0 || qy < 0 || qx >= sw || qy >= sh) {
+                continue;               /* 出屏的候选点不要 */
+            }
+            dx = qx - cx;
+            dy = qy - cy;
+            /* 左右优先：距离相同时横向便宜一点（指针通常横向移动） */
+            dist = dx * dx + dy * dy + ((i < 2) ? 0 : 64);
+            if (best < 0 || dist < best) {
+                best = dist;
+                px = qx;
+                py = qy;
+            }
+        }
+    }
+
+    if (px < 0 || py < 0) {
+        logd("pointerLeave window:%lx covers screen (%d,%d %dx%d), skip",
+             window, x0, y0, w, h);
+        return;
+    }
+    if (px >= sw) px = sw - 1;
+    if (py >= sh) py = sh - 1;
+
+    if (!loriePointerDeviceReady()) {
+        logd("pointerLeave window:%lx before InitInput, skip", window);
+        return;
+    }
+    valuator_mask_zero(&mask);
+    valuator_mask_set_double(&mask, 0, (double) px);
+    valuator_mask_set_double(&mask, 1, (double) py);
+    QueuePointerEvents(lorieMouse, MotionNotify, 0,
+                       POINTER_ABSOLUTE | POINTER_SCREEN | POINTER_NORAW, &mask);
+    logd("pointerLeave window:%lx (%d,%d %dx%d): (%d,%d) -> warp (%d,%d)",
+         window, x0, y0, w, h, lorie_last_pointer_x, lorie_last_pointer_y, px, py);
+}
+
+/* 失焦时是否把 X 输入焦点放回 PointerRoot（客户端才会收到 FocusOut）。
+ * 1 = 放回（默认）；0 = 不动焦点。
+ * 如果出现"切窗口后点回去没反应 / 要点两次"这类现象，先把它改成 0 验证是不是焦点策略引起的。 */
+#ifndef FDE_DROP_X_FOCUS
+#define FDE_DROP_X_FOCUS 1
+#endif
+
+/* 宿主窗口失焦：X 焦点放回 PointerRoot，客户端才会收到 FocusOut
+ * （否则插入符继续闪、模态对话框不收尾、incremental selection 不结束）。 */
+static void lorieDropInputFocus(void) {
+#if FDE_DROP_X_FOCUS
+    int rc = SetInputFocus(serverClient, inputInfo.keyboard, PointerRoot, RevertToPointerRoot,
+                           CurrentTime, TRUE);
+    /* rc==Success 才算成功；focus 打印 1 表示 PointerRoot、0 表示 None */
+    logd("focus lost -> SetInputFocus(PointerRoot) rc:%d focus:%lx", rc,
+         (unsigned long) (intptr_t) inputInfo.keyboard->focus->win);
+#else
+    logd("focus lost -> skipped (FDE_DROP_X_FOCUS=0)");
+#endif
+}
+
 void handleLorieEvents(int fd, maybe_unused int ready, maybe_unused void *data) {
     ValuatorMask mask;
     lorieEvent e = {0};
@@ -1542,6 +1872,12 @@ void handleLorieEvents(int fd, maybe_unused int ready, maybe_unused void *data) 
 //                        "handleLorieEvents: %d ", fd);
     if (read(fd, &e, sizeof(e)) == sizeof(e)) {
         switch (e.type) {
+            case EVENT_POINTER_LEAVE:
+                loriePointerLeaveWindow((Window) e.pointerLeave.window);
+                break;
+            case EVENT_FOCUS_LOST:
+                lorieDropInputFocus();
+                break;
             case EVENT_SCREEN_SIZE:
                 logd( "tx11-request", "window changed: %d %d",
                                     e.screenSize.width, e.screenSize.height);
@@ -1599,6 +1935,8 @@ void handleLorieEvents(int fd, maybe_unused int ready, maybe_unused void *data) 
                                                POINTER_RELATIVE | POINTER_ACCELERATE, &mask);
                         } else {
                             flags = POINTER_ABSOLUTE | POINTER_SCREEN | POINTER_NORAW;
+                            lorie_last_pointer_x = (int) e.mouse.x;
+                            lorie_last_pointer_y = (int) e.mouse.y;
                             valuator_mask_set_double(&mask, 0, (double) e.mouse.x);
                             valuator_mask_set_double(&mask, 1, (double) e.mouse.y);
                             QueuePointerEvents(lorieMouse, MotionNotify, 0, flags, &mask);
@@ -1817,17 +2155,38 @@ Java_com_fde_x11_LorieView_sendMouseEvent(unused JNIEnv *env, unused jobject cls
 }
 
 JNIEXPORT void JNICALL
-Java_com_fde_x11_LorieView_sendTouchEvent(unused JNIEnv *env, unused jobject cls, jint action,jint id, jint x, jint y) {
-    if (conn_fd != -1 && action != -1) {
+Java_com_fde_x11_LorieView_sendTouchEvent(unused JNIEnv *env, unused jobject cls, jint action,jint id, jint x, jint y) {    if (conn_fd != -1 && action != -1) {
         lorieEvent e = {.touch = {.t = EVENT_TOUCH, .type = action, .id = id, .x = x, .y = y}};
         write(conn_fd, &e, sizeof(e));
         checkConnection(env);
     }
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_fde_x11_LorieView_sendKeyEvent(unused JNIEnv *env, unused jobject cls, jint scan_code, jint key_code, jboolean key_down) {
+/* 指针离开宿主窗口（Activity 侧窗口边界 / 失焦 / 被别的 Android 窗口盖住时调用）。
+ * 只是发一条事件给 X server 线程，真正的 leave 由 loriePointerLeaveWindow() 处理。 */
+JNIEXPORT void JNICALL
+Java_com_fde_x11_LorieView_notifyPointerLeave(unused JNIEnv *env, unused jobject cls, jlong window) {
     if (conn_fd != -1) {
+        logd("lorieview notifyPointerLeave window:%lx", (unsigned long) window);
+        lorieEvent e = {.pointerLeave = {.t = EVENT_POINTER_LEAVE, .window = (uint32_t) window}};
+        write(conn_fd, &e, sizeof(e));
+        checkConnection(env);
+    }
+}
+
+/* 宿主窗口失焦：让 X 侧把焦点放回 PointerRoot（见 lorieDropInputFocus）。 */
+JNIEXPORT void JNICALL
+Java_com_fde_x11_LorieView_notifyFocusLost(unused JNIEnv *env, unused jobject cls) {
+    if (conn_fd != -1) {
+        logd("lorieview notifyFocusLost");
+        lorieEvent e = {.focusLost = {.t = EVENT_FOCUS_LOST}};
+        write(conn_fd, &e, sizeof(e));
+        checkConnection(env);
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_fde_x11_LorieView_sendKeyEvent(unused JNIEnv *env, unused jobject cls, jint scan_code, jint key_code, jboolean key_down) {    if (conn_fd != -1) {
         int code = (scan_code) ?: android_to_linux_keycode[key_code];
         logd( "Sending key: %d (%d %d %d)", code + 8, scan_code, key_code, key_down);
         lorieEvent e = {.key = {.t = EVENT_KEY, .key = code + 8, .state = key_down}};
@@ -1935,6 +2294,15 @@ Java_com_fde_x11_Xserver_removeWindow(JNIEnv *env, jobject thiz, jlong window) {
 
 JNIEXPORT void JNICALL
 Java_com_fde_x11_Xserver_sendMouseEvent(JNIEnv *env, jobject thiz, jfloat x, jfloat y,jint which_button, jboolean button_down, jboolean relative, jint index) {
+    /* 见 loriePointerDeviceReady()：设备还没建好就丢，别把 NULL 传进 GetPointerEvents */
+    if (!loriePointerDeviceReady()) {
+        static int dropped = 0;
+        if (dropped++ < 5) {
+            loge("sendMouseEvent before InitInput (mouse:%p relative:%p), drop x:%.0f y:%.0f detail:%d",
+                 (void *) lorieMouse, (void *) lorieMouseRelative, x, y, which_button);
+        }
+        return;
+    }
     if(which_button != 0){
         loge( "key_process x:%.0f y:%.0f detail:%d  down:%s relative:%d", x, y, which_button,
               button_down == 1 ? "true" : "false", relative);
@@ -1952,6 +2320,10 @@ Java_com_fde_x11_Xserver_sendMouseEvent(JNIEnv *env, jobject thiz, jfloat x, jfl
                                    POINTER_RELATIVE | POINTER_ACCELERATE, &mask);
             } else {
                 flags = POINTER_ABSOLUTE | POINTER_SCREEN | POINTER_NORAW;
+                // 应用的实际输入走的就是这条 Binder 路径（不经过 handleLorieEvents），
+                // 这里也要记，否则 leave 日志永远是 (-1,-1)。
+                lorie_last_pointer_x = (int) e.mouse.x;
+                lorie_last_pointer_y = (int) e.mouse.y;
                 valuator_mask_set_double(&mask, 0, (double) e.mouse.x);
                 valuator_mask_set_double(&mask, 1, (double) e.mouse.y);
                 QueuePointerEvents(lorieMouse, MotionNotify, 0, flags, &mask);
@@ -1960,6 +2332,18 @@ Java_com_fde_x11_Xserver_sendMouseEvent(JNIEnv *env, jobject thiz, jfloat x, jfl
         case 1: // BUTTON_LEFT
         case 2: // BUTTON_MIDDLE
         case 3: // BUTTON_RIGHT
+            if (!e.mouse.relative) {
+                /* 绝对坐标的按键：先把指针挪到该坐标再派发按键。
+                 * 否则按键事件不带位置，X 会按指针的"旧位置"分发点击——
+                 * launcher 上点一下想关掉悬浮窗时，点会落到上一次的位置上。 */
+                valuator_mask_zero(&mask);
+                valuator_mask_set_double(&mask, 0, (double) e.mouse.x);
+                valuator_mask_set_double(&mask, 1, (double) e.mouse.y);
+                QueuePointerEvents(lorieMouse, MotionNotify, 0,
+                                   POINTER_ABSOLUTE | POINTER_SCREEN | POINTER_NORAW, &mask);
+                lorie_last_pointer_x = (int) e.mouse.x;
+                lorie_last_pointer_y = (int) e.mouse.y;
+            }
             QueuePointerEvents(e.mouse.relative ? lorieMouseRelative : lorieMouse,
                                e.mouse.down ? ButtonPress : ButtonRelease,
                                e.mouse.detail, 0, &mask);

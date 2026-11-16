@@ -275,6 +275,16 @@ public class LorieView extends SurfaceView implements InputStub {
     public native void sendTextEvent(byte[] text);
     public native void sendUnicodeEvent(int code);
 
+    /**
+     * 指针离开宿主窗口（窗口边界 / 失焦 / 被别的 Android 窗口盖住）时调用，
+     * 让 X 侧补一次真实的 leave。X 的指针是服务端状态，应用收不到窗口外的事件，
+     * 不补的话 hover、tooltip、光标形状会停在离开前那一刻。
+     */
+    public native void notifyPointerLeave(long window);
+
+    /** 宿主窗口失去焦点：让 X 侧把输入焦点放回 PointerRoot，客户端才会收到 FocusOut。 */
+    public native void notifyFocusLost();
+
     static {
         System.loadLibrary("Xlorie");
     }
