@@ -611,15 +611,29 @@ public class AppListActivity extends AppCompatActivity {
 
 
     /**
-     * true：走 binder 直接启动（vendor.openfde.launcher）；
-     * false：走原来的 HTTP -> fde_ctrl。
-     * 用来对比两种方案"点击 -> 窗口可见"的耗时（FdeBench.clickTotal）。
+     * 启动方式开关（运行时属性，改完立即生效，不需要重编 APK）：
+     *   adb shell setprop persist.fde.launch.binder 1   // 走 binder
+     *   adb shell setprop persist.fde.launch.binder 0   // 走原来的 HTTP -> fde_ctrl
+     * 用于对比两种方案"点击 -> 窗口可见"的耗时（FdeBench.clickTotal）。
      */
-    private static final boolean USE_BINDER_LAUNCH = true;
+    private static boolean useBinderLaunch() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            java.lang.reflect.Method get = sp.getMethod("getBoolean", String.class, boolean.class);
+            Object v = get.invoke(null, "persist.fde.launch.binder", true);
+            return !(v instanceof Boolean) || (Boolean) v;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
 
     private void startLinuxApp(AppListResult.DataBeanX.DataBean app, boolean finish) {
         FLog.l(TAG, "startLinuxApp: app:" + app + ", finish:" + finish + "");
-        if (USE_BINDER_LAUNCH) {
+        final boolean viaBinder = useBinderLaunch();
+        // 打点：标明这一轮用的是哪种启动方式，和后面 FdeBench 的 bound/clickTotal 对齐
+        android.util.Log.d("FdeBench", "launch mode=" + (viaBinder ? "binder" : "http")
+                + " app=" + app.Name);
+        if (viaBinder) {
             int pid = BinderLauncher.launch(app.Name, app.Path, ":" + DISPLAY_GLOBAL,
                     null, false);
             if (pid > 0) {
