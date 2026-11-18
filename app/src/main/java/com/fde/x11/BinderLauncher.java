@@ -25,6 +25,14 @@ public final class BinderLauncher {
     private BinderLauncher() {
     }
 
+    private static String safeDescriptor(IBinder binder) {
+        try {
+            return binder.getInterfaceDescriptor();
+        } catch (Throwable t) {
+            return "<" + t + ">";
+        }
+    }
+
     /**
      * @return 启动的 pid（>0 成功），-1 表示服务不可用或调用失败
      */
@@ -35,6 +43,8 @@ public final class BinderLauncher {
             Log.e(TAG, "launcher service not found: " + SERVICE);
             return -1;
         }
+        Log.d(TAG, "service=" + SERVICE + " binder=" + binder + " descriptor="
+                + safeDescriptor(binder));
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
@@ -53,7 +63,7 @@ public final class BinderLauncher {
             Log.d(TAG, "launch app=" + app + " pid=" + pid);
             return pid;
         } catch (Throwable t) {
-            Log.e(TAG, "launch failed: " + t);
+            Log.e(TAG, "launch failed: " + t, t);
             return -1;
         } finally {
             data.recycle();
