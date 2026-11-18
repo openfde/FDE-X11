@@ -14,6 +14,11 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.MANAGE_ACTIVITY_STACKS"
         tools:ignore="ProtectedPermissions" />
+    <!-- 预热宿主认领：ActivityOptions.setLaunchTaskId() 需要这个权限
+         （SafeActivityOptions.checkPermissions），没有它认领会抛 SecurityException
+         并静默回落到冷启动，预热池就白建了。 -->
+    <uses-permission android:name="android.permission.START_TASKS_FROM_RECENTS"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission
         android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />

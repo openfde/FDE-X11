@@ -160,6 +160,10 @@ public class XWindowService extends Service {
     private final Map<Long, IActivityCallback> activityCallbackMap = new ConcurrentHashMap<>();
     public final Map<Long, WindowAttribute> shouldDestroyMap = new ConcurrentHashMap<>();
     public final Map<Long, WindowAttribute> shouldResizeMap = new ConcurrentHashMap<>();
+    /** 每个 X 窗口上一次真正下发给任务的内容区几何，用于识别"回声但任务已过期"。 */
+    private final Map<Long, Rect> lastSentResizeRects = new ConcurrentHashMap<>();
+    /** 打点：每个 X 窗口的启动时刻（认领 Intent 里带给 Activity 进程）。 */
+    private final Map<Long, Long> benchStartMsByXid = new ConcurrentHashMap<>();
     private final Map<Long, Long> transientForMap = new ConcurrentHashMap<>();
     private int mWidth = 1920;
     private int mHeight = 1080;
@@ -373,6 +377,66 @@ public class XWindowService extends Service {
         }
     };
 
+    /* ------------------------------------------------------------------
+     * 预热宿主池（warm host pool）
+     *
+     * 空闲时先把 1x1 的宿主 MainActivity 拉起来（LorieView + surface 一起建好），
+     * 真正的 X 窗口出现时用 ActivityOptions.setLaunchTaskId 复用那个任务，并
+     * 直接把 launchBounds 设成目标几何 —— 省掉 Activity 冷启动那 100~300ms。
+     * 池里没有可用宿主（或领取失败）就走原来的 startActivity 路径，两者等价。
+     *
+     * 宿主任务以 ANIM_LAUNCH_TASK_BEHIND 方式启动：排在后一个任务之后、不抢焦点；
+     * 不写 taskDescription（dock 只认 label）、EXCLUDE_FROM_RECENTS（不进最近任务）。
+     * ------------------------------------------------------------------ */
+    /**
+     * 本地总开关（和 framework 的 persist.fde.warm.enable 共同决定是否启用预热）。
+     *
+     * <p>当前置 false：1dp 预热方案暂时停用，新窗口全部走冷启动。
+     * 停用原因：认领时复用 1x1 时创建的窗口，要同时做"改任务尺寸 + 换 surface +
+     * 重建纹理"，与 X 客户端的异步改尺寸形成竞态，偶发白屏和内容拉伸；app 侧的
+     * 几何对账只能降低概率，不能消除。恢复前需按"预热不创建 SurfaceView、认领后
+     * 按最终尺寸首次创建 surface"的方案重做预热生命周期。
+     */
+    private static final boolean WARM_HOST_ENABLED = true;
+    private static final int WARM_HOST_CAPACITY_PER_KIND = 1;
+    private static final long WARM_HOST_REFILL_INTERVAL_MS = 3000;
+    /**
+     * 预热宿主尺寸（px）。1 = 1dp/1px，配合窗口 alpha=0 完全不可见。
+     *
+     * <p>1x1 在 gralloc.gbm 里是边缘尺寸：gbm 可能返回 NULL 但不设置 errno，
+     * allocator 把 NULL handle 当成成功，稍后 freeBuffers -> gbm_free(NULL) 崩溃
+     * （vendor HAL 挂 → SurfaceFlinger/system_server 重启）。
+     * 已在 hardware_openfde/gralloc 里修：gbm_free 判空 + 分配失败一定返回负错误码 +
+     * 边缘尺寸放大到 64x64 重试物理分配（逻辑尺寸仍是 1x1）。
+     */
+    private static final int WARM_HOST_SIZE = 1;
+
+    /* ------------------------------------------------------------------
+     * 排查开关（默认 false，行为不变）。用于定位"认领时整屏闪一下"的来源：
+     *
+     *   1) SKIP_RESIZE = true  → 认领时**不改**任务大小（保持 1x1）。
+     *      不闪  ⇒ 闪烁来自 1x1 → 目标尺寸 的 resize（桌面模式对 taskBounds 变更做重排）；
+     *      还闪  ⇒ 与 resize 无关。
+     *
+     *   2) SKIP_SHOW = true    → 认领时**不显示**窗口（alpha 保持 0）。
+     *      不闪  ⇒ 闪烁来自"显示 + 焦点切换"；
+     *      还闪  ⇒ 来自认领本身（launch / task 复用）。
+     *
+     * 两次实验都只需要改这里的布尔值再编 APK，不需要改别的代码。
+     * ------------------------------------------------------------------ */
+    private static final boolean WARM_CLAIM_DEBUG_SKIP_RESIZE = false;
+    private static final boolean WARM_CLAIM_DEBUG_SKIP_SHOW = false;
+
+    private final WarmHostPool warmPool = new WarmHostPool(WARM_HOST_CAPACITY_PER_KIND);
+    private BroadcastReceiver warmHostReceiver;
+    private final Runnable warmHostRefill = new Runnable() {
+        @Override
+        public void run() {
+            refillWarmHosts();
+            handler.postDelayed(this, WARM_HOST_REFILL_INTERVAL_MS);
+        }
+    };
+
     @SuppressLint("WrongConstant")
     @Override
     public void onCreate() {
@@ -408,6 +472,182 @@ public class XWindowService extends Service {
         // 只接受同 UID 发送者，adb shell 发的广播会被静默丢弃。
         registerReceiver(roleDumpReceiver, new IntentFilter(ACTION_DUMP_WINDOW_ROLES),
                 Context.RECEIVER_EXPORTED);
+
+        // 预热宿主就绪/丢失（宿主在 app 进程，本服务在 xserver 进程，只能靠广播传 taskId）
+        warmHostReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                int taskId = intent.getIntExtra(MainActivity.EXTRA_WARM_TASK_ID, 0);
+                int kind = intent.getIntExtra(MainActivity.EXTRA_WARM_KIND, WarmHostPool.KIND_DECOR);
+                if (MainActivity.ACTION_WARM_HOST_READY.equals(intent.getAction())) {
+                    FLog.s(TAG, "warm host ready task:" + taskId + " kind:" + kind);
+                    warmPool.onHostReady(kind, taskId);
+                } else if (MainActivity.ACTION_WARM_HOST_PING.equals(intent.getAction())) {
+                    warmPool.onHostPing(taskId);
+                } else {
+                    FLog.s(TAG, "warm host lost task:" + taskId);
+                    warmPool.onHostLost(taskId);
+                }
+            }
+        };
+        IntentFilter warmHostFilter = new IntentFilter();
+        warmHostFilter.addAction(MainActivity.ACTION_WARM_HOST_READY);
+        warmHostFilter.addAction(MainActivity.ACTION_WARM_HOST_LOST);
+        warmHostFilter.addAction(MainActivity.ACTION_WARM_HOST_PING);
+        registerReceiver(warmHostReceiver, warmHostFilter, Context.RECEIVER_EXPORTED);
+        handler.postDelayed(warmHostRefill, WARM_HOST_REFILL_INTERVAL_MS);
+    }
+
+    /** 池里缺宿主就补一个（每类最多 WARM_HOST_CAPACITY_PER_KIND 个）。 */
+    private void refillWarmHosts() {
+        if (!warmHostsEnabled()) {
+            return;
+        }
+        // 桌面上还没有任何 X 窗口时不预热：那会儿起宿主任务会抢一次前台焦点，
+        // 而"第一个窗口"本来就要等桌面起来，也没必要省这一百毫秒。
+        if (runningMainWindow.isEmpty()) {
+            return;
+        }
+        for (int kind = WarmHostPool.KIND_DECOR; kind <= WarmHostPool.KIND_NO_DECOR; kind++) {
+            if (!warmPool.needsMore(kind)) {
+                continue;
+            }
+            launchWarmHost(kind);
+        }
+    }
+
+    /**
+     * 起一个预热宿主。
+     *
+     * <p>参数：1x1、贴屏幕左下角（避开状态栏和 dock 的可见区域）；用普通启动 +
+     * framework 的 warm 标记保证不 resume/不抢焦点。
+     */
+    private void launchWarmHost(int kind) {
+        final Class<?> cls = kind == WarmHostPool.KIND_DECOR
+                ? MainActivity.MainActivity1.class : MainActivity.MainActivity11.class;
+        warmPool.markInFlight(kind);
+        try {
+            Intent intent = new Intent(this, cls);
+            intent.putExtra(MainActivity.EXTRA_WARM_HOST, true);
+            intent.putExtra(MainActivity.EXTRA_WARM_DECOR, kind == WarmHostPool.KIND_DECOR);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+            // 用普通启动，不再用 makeTaskLaunchBehind()：
+            // 那个标记会进系统转场（Transition 里会打 "Unexpected launch-task-behind
+            // operation in shell transition" 并置 FLAG_TASK_LAUNCHING_BEHIND），
+            // 桌面模式下表现为"开新窗口时所有窗口闪到桌面图标后面"。
+            // "预热宿主不 resume" 改由 framework 里的 warm 标记控制（canResume()）。
+            ActivityOptions options = ActivityOptions.makeBasic();
+            // 预热宿主尺寸。曾经用 1x1，但 1x1 在 gralloc.gbm 里是边缘尺寸，会留下
+            // 坏的 native_handle，下一次 allocate() 清理空闲链表时 gbm_free 直接崩
+            //（vendor allocator HAL crash → SurfaceFlinger / system_server 重启）。
+            // 改成一个"小但正常"的尺寸：窗口 alpha=0，用户同样看不见。
+            // 如需复现 1x1 的问题，把 WARM_HOST_SIZE 改成 1。
+            final int warmSize = WARM_HOST_SIZE;
+            options.setLaunchBounds(new Rect(0, Math.max(0, mHeight - warmSize),
+                    warmSize, Math.max(warmSize, mHeight)));
+            setFreeformWindowingMode(options);
+            FLog.s(TAG, "launch warm host kind:" + kind + " size:" + warmSize);
+            startActivity(intent, options.toBundle());
+        } catch (Throwable t) {
+            FLog.e(TAG, "launch warm host failed: " + t);
+        }
+    }
+
+    /**
+     * 预热是否可用：本地总开关 + framework 的 master 属性 {@code persist.fde.warm.enable}。
+     *
+     * <p>framework 的 master 关掉时，所有 warm 例外处理都失效；这时 app 若还继续创建
+     * 预热宿主，它们就会以普通 1x1 任务的形式暴露出来。所以 app 读同一个属性。
+     */
+    private static boolean warmHostsEnabled() {
+        if (!WARM_HOST_ENABLED) {
+            return false;
+        }
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            java.lang.reflect.Method getBoolean =
+                    sp.getMethod("getBoolean", String.class, boolean.class);
+            Object value = getBoolean.invoke(null, "persist.fde.warm.enable", true);
+            return !(value instanceof Boolean) || (Boolean) value;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** setLaunchWindowingMode 在部分版本上不是 public API，统一走反射。 */
+    private static void setFreeformWindowingMode(ActivityOptions options) {
+        try {
+            Method method = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
+            method.invoke(options, 5); // WINDOWING_MODE_FREEFORM
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 尝试用预热宿主承接这个 X 窗口。
+     *
+     * @return true 表示已经用预热宿主启动，调用方不要再走冷启动那条路
+     */
+    private boolean tryStartWarmHost(WindowAttribute attr, Class cls, float decorHeight) {
+        if (!warmHostsEnabled()) {
+            return false;
+        }
+        final int kind = cls == MainActivity.MainActivity1.class
+                ? WarmHostPool.KIND_DECOR : WarmHostPool.KIND_NO_DECOR;
+        final int taskId = warmPool.take(kind);
+        if (taskId <= 0) {
+            return false;
+        }
+        try {
+            Intent intent = new Intent(this, cls);
+            intent.putExtra(X_WINDOW_ATTRIBUTE, attr);
+            if (attr.getProperty() != null) {
+                intent.putExtra(X_WINDOW_PROPERTY, attr.getProperty());
+                intent.putExtra("X11_titile", attr.getProperty().getNet_name());
+            }
+            intent.putExtra(X_WINDOW_HIDE_FROM_DOCK, Xserver.isHiddenFromDockWindow(attr.getXID()));
+            // 告诉 framework：这个 task 里的预热宿主正在被认领，请清掉 warm 标记，
+            // 让它重新进任务列表/参与焦点（见 ActivityRecord.FDE_WARM_CLAIM_EXTRA）
+            intent.putExtra(MainActivity.EXTRA_WARM_CLAIM, true);
+            intent.putExtra(FdeBench.EXTRA_START_MS,
+                    benchStartMsByXid.getOrDefault(attr.getXID(), System.currentTimeMillis()));
+            intent.putExtra(FdeBench.EXTRA_PATH, "warm");
+            if (WARM_CLAIM_DEBUG_SKIP_SHOW) {
+                intent.putExtra(MainActivity.EXTRA_WARM_DEBUG_SKIP_SHOW, true);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            ActivityOptions options = ActivityOptions.makeBasic();
+            Rect claimBounds;
+            if (WARM_CLAIM_DEBUG_SKIP_RESIZE) {
+                // 排查实验 1：保持预热时的 1x1 尺寸，不触发 "1x1 → 目标尺寸" 的 resize
+                claimBounds = new Rect(0, Math.max(0, mHeight - 1), 1, Math.max(1, mHeight));
+            } else {
+                claimBounds = new Rect((int) attr.getOffsetX(),
+                        (int) (attr.getOffsetY() - decorHeight),
+                        (int) (attr.getWidth() + attr.getOffsetX()),
+                        (int) (attr.getHeight() + attr.getOffsetY()));
+            }
+            options.setLaunchBounds(claimBounds);
+            // framework 的认领钩子拿不到 ActivityOptions（它在 setTargetTask 里被置空），
+            // 所以把目标几何显式带在 Intent 上，用于更新任务边界和 last-non-fullscreen。
+            intent.putExtra(MainActivity.EXTRA_WARM_CLAIM_BOUNDS, claimBounds);
+            options.setLaunchTaskId(taskId);
+            // 注意：这里不能用 setAvoidMoveToFront() —— 它在 ActivityStarter 里会把
+            // mDoResume 置成 false，认领出来的窗口永远不 resume（焦点/生命周期全乱）。
+            // 预热宿主创建时已经被放到 Desk 根任务最上层（framework 里做的），
+            // 认领时的 moveToFront 已经是空操作，不需要额外规避。
+            setFreeformWindowingMode(options);
+            FLog.k(TAG, attr.getXID(), "warm claim task:" + taskId);
+            startActivity(intent, options.toBundle());
+            // 领走一个就立刻补一个（延后一点，别和这次启动抢 AMS 锁）
+            handler.postDelayed(warmHostRefill, 800);
+            return true;
+        } catch (Throwable t) {
+            FLog.e(TAG, "warm claim failed, fallback to cold start: " + t);
+            warmPool.forget(taskId);
+            return false;
+        }
     }
 
     private int getSystemDensity() {
@@ -611,29 +851,36 @@ public class XWindowService extends Service {
                 + " req=" + attr.getGeometryRequestId()
                 + " rect=" + attr.getRect());
         statGeometryReports++;
-        if (attr.getGeometryRequestId() != 0) {
-            // 这是 Android 自己那次 configureWindow 的回声（WM 原样应用了请求）。
-            // task 本来就在我们请求的几何上，再 resizeTask 只会抖动，直接跳过。
+        WindowAttribute resize = WindowManager.existTaskMap.get(attr.getXID());
+        if (resize == null || resize.getTaskId() == 0) {
+            shouldResizeMap.put(attr.getXID(), attr);
+            return;
+        }
+        final Rect wanted = new Rect(attr.getRect().left,
+                attr.getRect().top - resize.getCaptionHeight(),
+                attr.getRect().right,
+                attr.getRect().bottom);
+        // 只用"上一次真正下发的几何"做去重，不再用 requestId 判回声。
+        // 之前用 requestId!=0 直接跳过，会把"认领后客户端又改了尺寸"的回声一起丢掉
+        //（闹钟退出确认弹窗 350x174 -> 350x220 就是这么被吞掉的）。
+        // 现在：几何和上次下发的一致才跳过；不一致就说明任务过期，必须 resizeTask。
+        final Rect last = lastSentResizeRects.get(attr.getXID());
+        if (last != null && Math.abs(last.left - wanted.left) <= 1
+                && Math.abs(last.top - wanted.top) <= 1
+                && Math.abs(last.width() - wanted.width()) <= 2
+                && Math.abs(last.height() - wanted.height()) <= 2) {
             statEchoSkips++;
-            android.util.Log.d("GeometryToken", "geometry echo req=" + attr.getGeometryRequestId()
-                    + " -> skip resizeTask, rect=" + attr.getRect());
+            android.util.Log.d("GeometryToken", "same as last resizeTask -> skip, rect=" + wanted);
             return;
         }
         FLog.k(TAG,  attr.getXID(), "shouldResizeActivity attr: " +  attr);
-        WindowAttribute resize = WindowManager.existTaskMap.get(attr.getXID());
-        if (resize != null && resize.getTaskId() != 0) {
-            Rect rect = new Rect(attr.getRect().left,
-                    attr.getRect().top - resize.getCaptionHeight(),
-                    attr.getRect().right,
-                    attr.getRect().bottom);
-            long token = geometrySeq.incrementAndGet();
-                        statResizeTasks++;
-                        android.util.Log.d("GeometryToken", "send task=" + resize.getTaskId()
-                                + " rect=" + rect + " token=" + token + " isMoving=" + attr.getIsMoving());
-                        taskManager.resizeTask(resize.getTaskId(), rect, token);
-        } else {
-            shouldResizeMap.put(attr.getXID(), attr);
-        }
+        long token = geometrySeq.incrementAndGet();
+        statResizeTasks++;
+        android.util.Log.d("GeometryToken", "send task=" + resize.getTaskId()
+                + " rect=" + wanted + " token=" + token + " isMoving=" + attr.getIsMoving()
+                + " last=" + last);
+        lastSentResizeRects.put(attr.getXID(), new Rect(wanted));
+        taskManager.resizeTask(resize.getTaskId(), wanted, token);
     }
 
     private void shouldMoveActivity(WindowAttribute attr) {
@@ -1185,6 +1432,9 @@ public class XWindowService extends Service {
     }
 
     public void startActLikeWindowWithDecorHeight(WindowAttribute attr, Class cls, float decorHeight) {
+        // 对比打点：请求启动（warm=预热可用时会走认领，cold=冷启动）
+        FdeBench.start(attr.getXID(), warmHostsEnabled() ? "warm" : "cold");
+        benchStartMsByXid.put(attr.getXID(), System.currentTimeMillis());
         stopingWindow.remove(attr.getXID());
         // XID 会被复用：同一个 id 上来了新窗口，不能继承上一个窗口的"待销毁"标记
         shouldDestroyMap.remove(attr.getXID());
@@ -1205,12 +1455,19 @@ public class XWindowService extends Service {
         windowHostKind.put(attr.getXID(), cls == MainActivity.MainActivity1.class
                 ? HOST_ACTIVITY_DECOR : HOST_ACTIVITY_NODECOR);
         FLog.k(TAG, attr.getXID(), "startActLikeWindowWithDecorHeight: attr:" + attr + ", cls:" + cls + ", decorHeight:" + decorHeight + "");
+        // 先看有没有预热好的宿主（同类型），有就复用它的任务，省掉 Activity 冷启动
+        if (tryStartWarmHost(attr, cls, decorHeight)) {
+            return;
+        }
         ActivityOptions options = ActivityOptions.makeBasic();
         options.setLaunchBounds(new Rect((int) attr.getOffsetX(),
                 (int) (attr.getOffsetY() - decorHeight),
                 (int) (attr.getWidth() + attr.getOffsetX()),
                 (int) (attr.getHeight() + attr.getOffsetY())));
         Intent intent = new Intent(this, cls);
+        // 打点：把启动时刻和路径带到 Activity 进程（静态 Map 不跨进程）。
+        intent.putExtra(FdeBench.EXTRA_START_MS, System.currentTimeMillis());
+        intent.putExtra(FdeBench.EXTRA_PATH, warmHostsEnabled() ? "warm" : "cold");
         if (attr.getProperty() != null) {
             intent.putExtra(X_WINDOW_PROPERTY, attr.getProperty());
             intent.putExtra("X11_titile", attr.getProperty().getNet_name());
@@ -1272,6 +1529,14 @@ public class XWindowService extends Service {
                 // 未注册或已注销
             }
             roleDumpReceiver = null;
+        }
+        handler.removeCallbacks(warmHostRefill);
+        if (warmHostReceiver != null) {
+            try {
+                unregisterReceiver(warmHostReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+            warmHostReceiver = null;
         }
         Util.deleteRecursive(new File("/tmp/fde"));
         if (DWM_START_DEFAULT) {

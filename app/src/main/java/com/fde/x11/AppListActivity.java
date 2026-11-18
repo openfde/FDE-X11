@@ -380,6 +380,7 @@ public class AppListActivity extends AppCompatActivity {
         if (isRight) {
             showOptionView(itemView, app, event);
         } else {
+            FdeBench.markClick();   // 打点：从点击图标开始计时
             load2Start(app, false);
         }
     };
@@ -609,8 +610,27 @@ public class AppListActivity extends AppCompatActivity {
     }
 
 
+    /**
+     * true：走 binder 直接启动（vendor.openfde.launcher）；
+     * false：走原来的 HTTP -> fde_ctrl。
+     * 用来对比两种方案"点击 -> 窗口可见"的耗时（FdeBench.clickTotal）。
+     */
+    private static final boolean USE_BINDER_LAUNCH = true;
+
     private void startLinuxApp(AppListResult.DataBeanX.DataBean app, boolean finish) {
         FLog.l(TAG, "startLinuxApp: app:" + app + ", finish:" + finish + "");
+        if (USE_BINDER_LAUNCH) {
+            int pid = BinderLauncher.launch(app.Name, app.Path, ":" + DISPLAY_GLOBAL,
+                    null, false);
+            if (pid > 0) {
+                tipLoadDialog.dismiss();
+                if (finish) {
+                    moveTaskToBack(false);
+                }
+                return;
+            }
+            FLog.l(TAG, "binder launch failed, fallback to http");
+        }
         QuietOkHttp.post(BASEURL + URL_STARTAPP_X)
                 .setCallbackToMainUIThread(true)
                 .addParams("App", app.Name)

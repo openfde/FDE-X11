@@ -436,7 +436,28 @@ extern "C" void wmClientGeometryApplied(Client *c)
          c->width, c->height, requestId,
          (expected_geometry.valid && !matches_expected)
              ? " (WM adjusted the geometry Android asked for)" : "");
-    syncConfigureRequest(c->x, c->y, c->width, c->height, c->frame, 2, requestId);
+
+    // 最后一道保险：同步给 Android 的尺寸不允许超过屏幕。OnConfigureRequest 已经按
+    // 屏幕截断，但最大化/拖动收尾等路径也会直接改 c->width/height；这些路径若带上
+    // 异常值（int16 上限 32767），同样会把 Android 任务撑到 3 万像素高，触发
+    // buffer 分配失败 + hwui 在无 surface 上绘制而 abort。这里只截断"同步给 Android
+    // 的那一份"数据，不改变 X 侧窗口本身。
+    int syncW = c->width;
+    int syncH = c->height;
+    if (c->screen_info)
+    {
+        if (syncW > c->screen_info->width)
+        {
+            syncW = c->screen_info->width;
+        }
+        if (syncH > c->screen_info->height)
+        {
+            syncH = c->screen_info->height;
+        }
+    }
+    if (syncW < 1) syncW = 1;
+    if (syncH < 1) syncH = 1;
+    syncConfigureRequest(c->x, c->y, syncW, syncH, c->frame, 2, requestId);
 }
 
 void updateSystemTrayIcon(jobject icon, XID window, long opcode)
@@ -798,6 +819,38 @@ void WindowManager::OnConfigureRequest(const XConfigureRequestEvent &e)
             /* Sorry, but it's not the right time for configure request */
             return ;
         }
+
+        // 客户端请求的尺寸可能顶到 X11 的 int16 上限（32767），例如终端按异常行高
+        // 算出来的 358x32767。窗口一旦比屏幕还大，会同时撑爆两处：
+        //   - X 侧渲染纹理按窗口尺寸分配；
+        //   - 几何同步到 Android 后，task/window surface 变成 358x32811 这类尺寸，
+        //     gralloc 申请失败，hwui 在已销毁的 surface 上绘制直接 abort
+        //     （日志里的 'drawRenderNode called on a context with no surface!'）。
+        // 这里按客户端所在屏幕截断，和大多数 WM 的 "窗口不能大过屏幕" 行为一致。
+        if (c->screen_info)
+        {
+            if ((value_mask & CWWidth) && changes.width > c->screen_info->width)
+            {
+                logd("clamp ConfigureRequest width %d -> %d (window 0x%lx)",
+                     changes.width, c->screen_info->width, c->window);
+                changes.width = c->screen_info->width;
+            }
+            if ((value_mask & CWHeight) && changes.height > c->screen_info->height)
+            {
+                logd("clamp ConfigureRequest height %d -> %d (window 0x%lx)",
+                     changes.height, c->screen_info->height, c->window);
+                changes.height = c->screen_info->height;
+            }
+        }
+        if ((value_mask & CWWidth) && changes.width < 1)
+        {
+            changes.width = 1;
+        }
+        if ((value_mask & CWHeight) && changes.height < 1)
+        {
+            changes.height = 1;
+        }
+
         // clientAdjustCoordGravity (c, c->gravity, &wc, &ev->value_mask);
         clientMoveResizeWindow (c, &changes, value_mask);
     }

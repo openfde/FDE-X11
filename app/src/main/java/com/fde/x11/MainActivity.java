@@ -240,6 +240,287 @@ public class MainActivity extends Activity {
      *     recently supplied in {@link #onSaveInstanceState}.  <b><i>Note: Otherwise it is null.</i></b>
      *
      */
+    /* ------------------------------------------------------------------
+     * 预热宿主（warm host）
+     *
+     * XWindowService 空闲时先把这个 Activity 拉起来（1x1、透明、不可聚焦、
+     * 不进任务栏），连 LorieView 的 surface 一起准备好；真正的 X 窗口到来时
+     * 只需要 onNewIntent 里接上新的 WindowAttribute，并把缓存好的 surface
+     * 绑到新 XID 上，省掉 Activity 冷启动那 100~300ms。
+     * ------------------------------------------------------------------ */
+    public static final String EXTRA_WARM_HOST = "fde.warm_host";
+    public static final String EXTRA_WARM_CLAIM = "fde.warm_claim";
+    public static final String EXTRA_WARM_DECOR = "fde.warm_decor";
+    public static final String ACTION_WARM_HOST_READY = "com.fde.x11.WARM_HOST_READY";
+    public static final String ACTION_WARM_HOST_LOST = "com.fde.x11.WARM_HOST_LOST";
+    /** 心跳：证明这个 task 还活着，池子里过期的 taskId 会被丢弃。 */
+    public static final String ACTION_WARM_HOST_PING = "com.fde.x11.WARM_HOST_PING";
+    public static final String EXTRA_WARM_TASK_ID = "warm_task_id";
+    public static final String EXTRA_WARM_KIND = "warm_kind";
+    /** 排查开关：认领时不显示窗口（保持 alpha 0），见 XWindowService.WARM_CLAIM_DEBUG_SKIP_SHOW。 */
+    public static final String EXTRA_WARM_DEBUG_SKIP_SHOW = "fde.warm_debug_skip_show";
+    /** 认领时带上的目标任务几何（Rect），framework 用它更新任务边界和 last-non-fullscreen。 */
+    public static final String EXTRA_WARM_CLAIM_BOUNDS = "fde.warm_claim_bounds";
+
+    private static final long WARM_HOST_PING_INTERVAL_MS = 3000;
+    private final Runnable warmHostPing = new Runnable() {
+        @Override
+        public void run() {
+            if (!warmHost || !warmReadyReported) {
+                return;
+            }
+            Intent intent = new Intent(ACTION_WARM_HOST_PING);
+            intent.setPackage(getPackageName());
+            intent.putExtra(EXTRA_WARM_TASK_ID, getTaskId());
+            sendBroadcast(intent);
+            handler.postDelayed(this, WARM_HOST_PING_INTERVAL_MS);
+        }
+    };
+
+    private boolean warmHost;
+    /** 预热阶段 surface 已就绪但还没有 XID 可绑，先存这里，领取后立刻用上。 */
+    private Surface warmSurface;
+    private boolean warmReadyReported;
+
+    /** 这个宿主是不是还没有绑定任何 X 窗口。 */
+    private boolean isWarmPlaceholder() {
+        return warmHost || (mAttribute != null && mAttribute.getXID() == 0);
+    }
+
+    private static WindowAttribute newWarmPlaceholder() {
+        WindowAttribute warm = new WindowAttribute();
+        warm.setXID(0);
+        warm.setIndex(-1);
+        warm.setWidth(1);
+        warm.setHeight(1);
+        return warm;
+    }
+
+    private boolean isWarmHostIntent() {
+        return getIntent() != null && getIntent().getBooleanExtra(EXTRA_WARM_HOST, false);
+    }
+
+    private int warmHostKind() {
+        return this instanceof MainActivity1 ? WarmHostPool.KIND_DECOR : WarmHostPool.KIND_NO_DECOR;
+    }
+
+    private void applyWarmHostWindowFlags() {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
+        // freeform 任务有最小尺寸（实测 220dp），1x1 的请求会被 AMS 撑大，
+        // 所以不能指望"够小就看不见"——直接把窗口 alpha 设成 0，
+        // SurfaceView 的 surface 照常创建，但用户完全看不到这块占位窗口。
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.alpha = 0f;
+        getWindow().setAttributes(lp);
+        FLog.a("warm", getWindowId(), "warm host ready, task=" + getTaskId() + " kind=" + warmHostKind());
+    }
+
+    /** 告诉 XWindowService "这个 task 可以用来接 X 窗口了"。 */
+    private void notifyWarmHostReady() {
+        if (!warmHost || warmReadyReported) {
+            return;
+        }
+        warmReadyReported = true;
+        Intent intent = new Intent(ACTION_WARM_HOST_READY);
+        intent.setPackage(getPackageName());
+        intent.putExtra(EXTRA_WARM_TASK_ID, getTaskId());
+        intent.putExtra(EXTRA_WARM_KIND, warmHostKind());
+        sendBroadcast(intent);
+        FLog.a("warm", getWindowId(), "notify ready task=" + getTaskId());
+        // 心跳续期：进程被杀/任务被系统回收后 XWindowService 能通过 TTL 把这条
+        // 记录丢掉，避免下次拿着一个已经死掉的 taskId 去 setLaunchTaskId（那样
+        // 启动会静默失败，窗口就"点开却不显示"）。
+        handler.removeCallbacks(warmHostPing);
+        handler.postDelayed(warmHostPing, WARM_HOST_PING_INTERVAL_MS);
+    }
+
+    private void notifyWarmHostLost() {
+        if (!warmReadyReported) {
+            return;
+        }
+        Intent intent = new Intent(ACTION_WARM_HOST_LOST);
+        intent.setPackage(getPackageName());
+        intent.putExtra(EXTRA_WARM_TASK_ID, getTaskId());
+        intent.putExtra(EXTRA_WARM_KIND, warmHostKind());
+        sendBroadcast(intent);
+        FLog.a("warm", getWindowId(), "notify lost task=" + getTaskId());
+    }
+
+    /**
+     * 领取预热宿主：把 onNewIntent 带进来的真实窗口属性接上。
+     *
+     * <p>顺序很重要：先把属性/标题/surface 都准备好，再清掉窗口的
+     * NOT_FOCUSABLE/NOT_TOUCHABLE —— X server 拿到 surface 后立刻就能渲染首帧，
+     * 用户看到的第一次显示就是窗口内容，而不是一块空白。
+     */
+    private void claimWarmHost(Intent intent) {
+        WindowAttribute attr = intent.getParcelableExtra(X_WINDOW_ATTRIBUTE);
+        if (attr == null) {
+            return;
+        }
+        FLog.a("warm", getWindowId(), "claim xid=" + Long.toHexString(attr.getXID()) + " task=" + getTaskId());
+        setIntent(intent);
+        warmHost = false;
+        mAttribute = attr;
+        benchStartMs = intent.getLongExtra(FdeBench.EXTRA_START_MS, 0);
+        benchPath = intent.getStringExtra(FdeBench.EXTRA_PATH) != null
+                ? intent.getStringExtra(FdeBench.EXTRA_PATH) : "warm";
+        mProperty = intent.getParcelableExtra(X_WINDOW_PROPERTY);
+        mIndex = attr.getIndex();
+        WindowCode = attr.getXID();
+        mWindowRect.set(attr.getRect());
+        App.getApp().windowAttrMap.put(attr.getXID(), attr);
+        attr.setCaptionHeight(mDecorCaptionViewHeight);
+        attr.setTaskId(getTaskId());
+        mXserviceWrapper.mAttribute = attr;
+        mXserviceWrapper.updateCoordinate(attr);
+        // 预热阶段没有 Property，标题/图标/任务描述都是空的；认领后补一次，
+        // 否则 caption 和 dock 里的标题会停在预热时的空值。
+        applyPropertyToWindow();
+        applyInitialTaskDescription();
+        // 冷启动路径在 onCreate 末尾会按 captionShowing 决定是否隐藏标题栏，
+        // 认领路径同样要做，否则无装饰宿主认领后会多出一条 caption。
+        if (!captionShowing && mFrameworkOperations != null) {
+            mFrameworkOperations.hideDecorCaptionView(this);
+        }
+        LorieView lorieView = getLorieView();
+        if (lorieView != null) {
+            lorieView.setTag(R.id.WINDOW_ARRTRIBUTE, attr);
+            lorieView.updateCoordinate(attr);
+            // B 方案：预热阶段 LorieView 是 GONE（不建 surface）；认领时任务/窗口已是
+            // 最终尺寸，这时再 VISIBLE，SurfaceView 会按最终尺寸首次创建，无需替换。
+            lorieView.setVisibility(View.VISIBLE);
+        }
+        broadcastTaskId(true);
+        // 清掉预热期间的"不可见/不可交互"标志，窗口从这一刻起参与正常焦点调度
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+        // 恢复 alpha：预热期间是 0（完全透明），claim 后要真正显示内容。
+        // 排查开关 SKIP_SHOW 打开时保持 0（窗口不显示），用于定位闪烁是否来自"显示"。
+        boolean skipShow = intent.getBooleanExtra(EXTRA_WARM_DEBUG_SKIP_SHOW, false);
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.alpha = skipShow ? 0f : 1f;
+        getWindow().setAttributes(lp);
+        if (skipShow) {
+            FLog.a("warm", getWindowId(), "DEBUG skip show: keep alpha 0");
+        }
+        Surface surface = warmSurface != null
+                ? warmSurface
+                : (lorieView != null ? lorieView.getHolder().getSurface() : null);
+        warmSurface = null;
+        if (surface != null && surface.isValid()) {
+            serviceWindowChange(surface, attr.getOffsetX(), attr.getOffsetY(),
+                    attr.getWidth(), attr.getHeight(), attr.getIndex(),
+                    attr.getWindowPtr(), attr.getXID());
+            if (benchStartMs > 0) {
+                android.util.Log.d("FdeBench", "bound xid=" + Long.toHexString(attr.getXID())
+                        + " path=" + benchPath + " total=" + (System.currentTimeMillis() - benchStartMs) + "ms");
+                benchStartMs = 0;
+            }
+        } else {
+            // B 方案：预热阶段 LorieView 是 GONE，surface 不存在；认领时才 VISIBLE，
+            // SurfaceView 的 surface 是异步创建的。这里**不能**同步绑定（会绑到空
+            // surface，表现为白屏 + 点击无响应，必须移动/改尺寸触发 relayout 才恢复）。
+            // 挂起绑定，等 onSurfaceRealSizeChanged 回调；再主动 requestLayout 一次，
+            // 并在 200ms 后兜底重试一次。
+            needSurface = true;
+            if (lorieView != null) {
+                lorieView.requestLayout();
+            }
+            handler.postDelayed(() -> {
+                if (!needSurface || mAttribute == null || mXserviceWrapper == null) {
+                    return;
+                }
+                LorieView view = getLorieView();
+                Surface retry = view != null ? view.getHolder().getSurface() : null;
+                if (retry != null && retry.isValid()) {
+                    serviceWindowChange(retry, mAttribute.getOffsetX(), mAttribute.getOffsetY(),
+                            mAttribute.getWidth(), mAttribute.getHeight(), mAttribute.getIndex(),
+                            mAttribute.getWindowPtr(), mAttribute.getXID());
+                    needSurface = false;
+                    FLog.a("warm", getWindowId(), "claim: surface bound on retry");
+                } else {
+                    FLog.a("warm", getWindowId(), "claim: surface still invalid after retry");
+                }
+            }, 200);
+            FLog.a("warm", getWindowId(), "claim: surface not ready, deferred binding");
+        }
+        // 不再调用 am.moveTaskToFront()：
+        // ActivityTaskSupervisor.moveTasksToFrontIfNeeded() 会先
+        // moveHomeRootTaskToFrontIfNeeded() 把 launcher 的 home 任务提到最前，再把目标
+        // 任务压回去。桌面模式下所有窗口都在 Desk 根任务里，home 被提起来的那一瞬间
+        // 就是"所有窗口闪到桌面图标后面"的来源。
+        // 认领本身走的是 ActivityStarter 的 reuse 路径（avoidMoveToFront()==false），
+        // 那里已经把目标任务在 Desk 根任务内置顶，且 inMultiWindowMode() 下不会动 home。
+        FLog.a("warm", getWindowId(), "claim done, surface=" + surface);
+        scheduleClaimNudge();
+    }
+
+    /**
+     * 认领后的补偿动作：把任务高度 +1px 再还原。
+     *
+     * <p>等价于用户"手动拖动/改一下尺寸"——会强制一次 layout，驱动 SurfaceView 创建
+     * surface、onSurfaceRealSizeChanged 回调、X 侧几何/输入区域同步。用于兜住
+     * "认领后白屏、点击无响应"这类 surface 建立时序问题。
+     */
+    /** 用当前 LorieView 的 surface 再绑一次，并把当前几何/输入区域同步给 X（补偿路径用）。 */
+    private void rebindSurfaceAndGeometry() {
+        if (mAttribute == null || mXserviceWrapper == null) {
+            return;
+        }
+        LorieView view = getLorieView();
+        Surface surface = view != null ? view.getHolder().getSurface() : null;
+        if (surface == null || !surface.isValid()) {
+            FLog.a("warm", getWindowId(), "rebind skipped: surface invalid");
+            return;
+        }
+        serviceWindowChange(surface, mAttribute.getOffsetX(), mAttribute.getOffsetY(),
+                mAttribute.getWidth(), mAttribute.getHeight(), mAttribute.getIndex(),
+                mAttribute.getWindowPtr(), mAttribute.getXID());
+        FLog.a("warm", getWindowId(), "rebind surface+geometry after nudge");
+    }
+
+    private void scheduleClaimNudge() {        handler.postDelayed(() -> {
+            if (mAttribute == null || isFinishing()) {
+                return;
+            }
+            final Rect cur = new Rect(mWindowRect);
+            // resizeTask 要的是"任务边界"（含标题栏），mWindowRect 是内容区。
+            // 之前直接把内容区当任务边界下发，每次认领都会把任务高度再减掉一个
+            // caption 高度，重复打开同一个程序窗口就越来越矮。
+            final int caption = captionShowing ? (int) mDecorCaptionViewHeight : 0;
+            cur.top -= caption;
+            if (cur.width() <= 0 || cur.height() <= 0) {
+                return;
+            }
+            FLog.a("warm", getWindowId(), "claim nudge: " + cur);
+            final ActivityTaskManager taskManager =
+                    (ActivityTaskManager) getSystemService("activity_task");
+            Rect bumped = new Rect(cur.left, cur.top, cur.right, cur.bottom + 1);
+            taskManager.resizeTask(getTaskId(), bumped);
+            handler.postDelayed(() -> {
+                if (mAttribute != null) {
+                    taskManager.resizeTask(getTaskId(), cur);
+                    // 还原后再做一次 surface 重绑 + 几何同步：nudge 引起的 relayout 让
+                    // surface 重新创建后，必须把新的 surface 和几何/输入区域告诉 X，
+                    // 否则渲染和点击仍停留在旧状态。
+                    handler.postDelayed(() -> rebindSurfaceAndGeometry(), 120);
+                }
+            }, 60);
+        }, 250);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null && intent.getParcelableExtra(X_WINDOW_ATTRIBUTE) != null
+                && (warmHost || isWarmPlaceholder())) {
+            claimWarmHost(intent);
+        }
+    }
+
     @Override
     @SuppressLint({"AppCompatMethod", "ObsoleteSdkInt", "ClickableViewAccessibility", "WrongConstant", "UnspecifiedRegisterReceiverFlag"})
     protected void onCreate(Bundle savedInstanceState) {
@@ -262,10 +543,19 @@ public class MainActivity extends Activity {
 //        requestWindowFeature(Window.FEATURE_NO_TITLE);
         initView();
         initEvent();
-
-        broadcastTaskId(true);
         mFrameworkOperations = FrameworkFactory.create(new WeakReference<>(this),
                 !captionShowing);
+        if (warmHost) {
+            // 预热宿主：不可聚焦、不接收触摸，只把 surface 备好，等 claim 时再放开。
+            // 不广播 taskId（xid=0 的占位不能进 dock），也不做装饰相关操作。
+            applyWarmHostWindowFlags();
+            // 在这里就登记：launch-behind 的任务不一定会走到 onResume，
+            // 只在 onResume 登记会导致池子永远填不满。
+            notifyWarmHostReady();
+            return;
+        }
+
+        broadcastTaskId(true);
         if(!captionShowing){
             mFrameworkOperations.hideDecorCaptionView(this);
         }
@@ -302,6 +592,12 @@ public class MainActivity extends Activity {
         FLog.a(TAG, "initXParams mDecorCaptionViewHeight:" + mDecorCaptionViewHeight);
         am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
         mAttribute = getIntent().getParcelableExtra(X_WINDOW_ATTRIBUTE);
+        if (mAttribute == null && isWarmHostIntent()) {
+            // 预热宿主：没有真实 X 窗口，用一个 xid=0 的占位属性把 init 流程跑完，
+            // 这样 LorieView/surface/输入通道全部就绪，claim 时只换属性不重建。
+            warmHost = true;
+            mAttribute = newWarmPlaceholder();
+        }
         if(mAttribute != null){
             mIndex = mAttribute.getIndex();
             WindowCode = mAttribute.getXID();
@@ -309,31 +605,53 @@ public class MainActivity extends Activity {
             App.getApp().windowAttrMap.put(mAttribute.getXID(), mAttribute);
             mAttribute.setCaptionHeight(mDecorCaptionViewHeight);
             mAttribute.setTaskId(getTaskId());
+            if (!warmHost) {
+                benchStartMs = getIntent().getLongExtra(FdeBench.EXTRA_START_MS, 0);
+                if (benchStartMs == 0) {
+                    // 兜底：没拿到启动时刻时，至少从 Activity 创建开始计时
+                    benchStartMs = System.currentTimeMillis();
+                }
+                String p = getIntent().getStringExtra(FdeBench.EXTRA_PATH);
+                benchPath = p != null ? p : "cold";
+            }
         }
         mProperty = getIntent().getParcelableExtra(X_WINDOW_PROPERTY);
-        if(mProperty != null){
-            String wmClass = mProperty.getWm_class();
-            String netName = mProperty.getNet_name();
-            FLog.a("lifecycle", getWindowId(), " wmclass:" + wmClass + " netName:" +  netName);
-            this.title  = TextUtils.isEmpty(netName) ? (TextUtils.isEmpty(wmClass) ? APP_TITLE_PREFIX: APP_TITLE_PREFIX + ": "+ wmClass) : APP_TITLE_PREFIX + ": "+ netName;
-            if(mProperty.getIcon() != null && !isHiddenFromDock()) {
-                ActivityManager.TaskDescription description = new ActivityManager.TaskDescription("FDE::TITLE::"+ title, mProperty.getIcon(), 0);
-                MainActivity.this.setTaskDescription(description);
-            }
-            if(FLog.SHOW_DEBUG_TITLE) {
-                String windowid = Long.toHexString(getWindowId());
-                setTitle("FDE::TITLE::" + title + " id:0x" + windowid);
-            } else {
-                setTitle("FDE::TITLE::" + title);
-            }
-            FLog.a("lifecycle",getWindowId(), title);
-            if (mAttribute != null) {
-                App.getApp().windowPropertyMap.put(mAttribute.getXID(), mProperty);
-            }
-        }
+        applyPropertyToWindow();
         mXserviceWrapper = new XserviceInterfaceWrapper();
         mXserviceWrapper.mAttribute = mAttribute;
         mXserviceWrapper.updateCoordinate(mAttribute);
+    }
+
+    /**
+     * 把当前窗口的 Property（标题/图标）应用到窗口标题、任务描述上。
+     *
+     * <p>冷启动路径在 {@link #initXParams()} 里调用；认领预热宿主时也必须再调用一次——
+     * 预热阶段没有 Property，caption 和任务描述都是空值，认领后不刷新就会停在旧内容上。
+     */
+    private void applyPropertyToWindow() {
+        if (mProperty == null) {
+            return;
+        }
+        String wmClass = mProperty.getWm_class();
+        String netName = mProperty.getNet_name();
+        FLog.a("lifecycle", getWindowId(), " wmclass:" + wmClass + " netName:" + netName);
+        this.title = TextUtils.isEmpty(netName)
+                ? (TextUtils.isEmpty(wmClass) ? APP_TITLE_PREFIX : APP_TITLE_PREFIX + ": " + wmClass)
+                : APP_TITLE_PREFIX + ": " + netName;
+        if (mProperty.getIcon() != null && !isHiddenFromDock()) {
+            ActivityManager.TaskDescription description =
+                    new ActivityManager.TaskDescription("FDE::TITLE::" + title, mProperty.getIcon(), 0);
+            setTaskDescription(description);
+        }
+        if (FLog.SHOW_DEBUG_TITLE) {
+            setTitle("FDE::TITLE::" + title + " id:0x" + Long.toHexString(getWindowId()));
+        } else {
+            setTitle("FDE::TITLE::" + title);
+        }
+        FLog.a("lifecycle", getWindowId(), title);
+        if (mAttribute != null) {
+            App.getApp().windowPropertyMap.put(mAttribute.getXID(), mProperty);
+        }
     }
 
     private void updateWindowParams() {
@@ -361,6 +679,11 @@ public class MainActivity extends Activity {
      * <p>标题优先级：{@code _NET_WM_NAME} → {@code WM_NAME} → {@code WM_CLASS} → 兜底常量。
      */
     private void applyInitialTaskDescription() {
+        if (isWarmPlaceholder()) {
+            // 预热宿主不写 label：dock（DockAppsProvider）只认 label，没有 label 就不会显示
+            FLog.a(TAG, "applyInitialTaskDescription: skip (warm host)");
+            return;
+        }
         if (isHiddenFromDock()) {
             // SKIP_TASKBAR：不设 label，DockAppsProvider 的
             // `taskDescription?.label ?: return` 会直接跳过这个窗口。
@@ -390,6 +713,28 @@ public class MainActivity extends Activity {
             setTaskDescription(new ActivityManager.TaskDescription("FDE::TITLE::" + label));
         }
         FLog.a(TAG, "applyInitialTaskDescription: " + label + " icon:" + (icon != null));
+        broadcastTaskDescriptionUpdated(icon);
+    }
+
+    /**
+     * 广播"任务描述/图标已更新"给 dock（systemuiplugin 的 DockAppsProvider）。
+     *
+     * <p>dock 侧缓存了图标，setTaskDescription() 不会触发它刷新；这里主动通知，
+     * 由 dock 更新对应条目的 icon/label（避免改 framework）。
+     */
+    private void broadcastTaskDescriptionUpdated(Bitmap icon) {
+        try {
+            Intent intent = new Intent("com.fde.x11.TASK_DESCRIPTION_UPDATED");
+            intent.putExtra("taskId", getTaskId());
+            intent.putExtra("title", "FDE::TITLE::" + title);
+            if (icon != null) {
+                intent.putExtra("icon", icon);
+            }
+            sendBroadcast(intent);
+            FLog.a(TAG, "broadcast task description updated, icon=" + (icon != null));
+        } catch (Throwable t) {
+            FLog.a(TAG, "broadcast task description failed: " + t);
+        }
     }
 
     /**
@@ -426,6 +771,12 @@ public class MainActivity extends Activity {
         FLog.a("lifecycle", getWindowId(), "glversion: " + ci.reqGlEsVersion);
         lorieView.setZOrderOnTop(false);
         lorieView.updateCoordinate(mAttribute);
+        // B 方案：预热宿主不创建 surface。LorieView 先 GONE，认领时再 VISIBLE，
+        // 让 SurfaceView/BufferQueue 按最终窗口尺寸一次性创建，避免"1x1 表面 -> 真实尺寸"
+        // 的替换（白屏/拉伸的根源）。Activity 实例、窗口、输入通道仍然在预热阶段就绪。
+        if (warmHost) {
+            lorieView.setVisibility(View.GONE);
+        }
         View lorieParent = (View) lorieView.getParent();
         lorieView.setTag(R.id.WINDOW_ARRTRIBUTE, mAttribute);
         mWindowInputEventSender = new InputEventSender(lorieView);
@@ -639,6 +990,12 @@ public class MainActivity extends Activity {
         FLog.a("lifecycle", getWindowId(), "onResume");
 //        mapXWindow();
         detectViewRequestFocus();
+        if (warmHost) {
+            // 任务已经在前台、窗口可见，surface 也就绪了，可以交给 XWindowService 了。
+            // 其他"藏起来"的事情（不进任务栏/最近任务/不拿焦点）由 framework 里的
+            // warm host 标记负责，这里不做任何生命周期操作。
+            notifyWarmHostReady();
+        }
     }
 
     @Override
@@ -755,7 +1112,8 @@ public class MainActivity extends Activity {
         super.onStop();
         FLog.a("lifecycle", getWindowId(), "onStop");
         // 类型切换重启期间不解绑：新宿主的绑定不能被旧宿主的事件打掉
-        if (mAttribute != null && !mRestartingForTypeChange) {
+        // 预热宿主（xid=0）没有 X 窗口可解绑，而且它在后台是常态——不能当成"窗口被隐藏"
+        if (mAttribute != null && !mRestartingForTypeChange && !isWarmPlaceholder()) {
             serviceWindowChange(getLorieView().getHolder().getSurface(),
                     0, 0,-1, -1,
                     mAttribute.getIndex(),mAttribute.getWindowPtr(), mAttribute.getXID());
@@ -772,16 +1130,22 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        // 预热宿主的 mAttribute 是 xid=0 的占位，走 closeXWindow 会误关窗口 0，
+        // 也不该广播 task 移除（它从来没进过 dock）
+        final boolean wasWarm = isWarmPlaceholder();
+        if (wasWarm) {
+            notifyWarmHostLost();
+        }
         if (mRestartingForTypeChange) {
             // 因窗口类型变化重启：保留 X 窗口，等待 service 以新的宿主类型重建
             FLog.a("window", getWindowId(), "onDestroy: restarting for type change, keep X window alive");
-        } else {
+        } else if (!wasWarm) {
             closeXWindow();
         }
         unregisterReceiver(receiver);
         unbindService(connection);
 //        stopFloatViews();
-        if(mAttribute != null){
+        if(mAttribute != null && !wasWarm){
             mXserviceWrapper.unregisterActivityCallback(mAttribute.getXID(), iActivityCallback);
         }
         mXserviceWrapper.disableService();
@@ -791,7 +1155,7 @@ public class MainActivity extends Activity {
         mClipboardManager = null;
         mOnPrimaryClipChangedListener = null;
         EventBus.getDefault().unregister(this);
-        if (!mRestartingForTypeChange) {
+        if (!mRestartingForTypeChange && !wasWarm) {
             broadcastTaskId(false);
         }
         FLog.k(TAG, getWindowId(), "onDestroy");
@@ -853,6 +1217,9 @@ public class MainActivity extends Activity {
     private Rect mCallbackBounds;
     /** 上一次推给 X 的几何，用于去抖（避免拖拽时重复 configure）。 */
     private int[] mLastPushedGeometry;
+    /** 打点：本次窗口的启动时刻与路径（由 XWindowService 通过 Intent 传入）。 */
+    private long benchStartMs;
+    private String benchPath = "cold";
     private Rect mCallbackAppBounds;
     private int mCallbackSource = BOUNDS_SOURCE_UNKNOWN;
     private long mCallbackToken;
@@ -939,6 +1306,9 @@ public class MainActivity extends Activity {
                     " GLOBAL_DENSITY:" + GLOBAL_DENSITY);
             boolean samePosition = atSamePosition(rect);
             boolean sameSize = atSameSize(rect);
+            // 这次 bounds 变化是不是"我们自己的 X→Android 同步"的回声：
+            // 回声/宽限期方案已验证失败（mate-terminal 反而被改坏），先全部撤回，
+            // 恢复"Android 几何总是推回 X"的原行为，再另找方案。
             if( (newConfig ||  !samePosition || !sameSize) /* &&  !isTaskMoving*/ ){
                 // 上一轮把窗口最大化后关闭时，Android 的 task 和 X 侧窗口都会被恢复成最大化。
                 // 此时 xfwm（fusionwindowmanager 的窗口管理内核）会把自己的最大化几何重新套用，
@@ -1013,6 +1383,7 @@ public class MainActivity extends Activity {
             if (prop.getIcon() != null && !isHiddenFromDock()) {
                 ActivityManager.TaskDescription description = new ActivityManager.TaskDescription("FDE::TITLE::"+ title, prop.getIcon(), 0);
                 setTaskDescription(description);
+                broadcastTaskDescriptionUpdated(prop.getIcon());
             }
             setTitle("FDE::TITLE::"+ title);
         }
@@ -1103,7 +1474,9 @@ public class MainActivity extends Activity {
         if (mAttribute == null || mXserviceWrapper == null) {
             return;
         }
-        // 只负责渲染用的 Surface 绑定；几何只由 checkConfigBeforeExec 决定。
+        // 内容尺寸对账（reconcileTaskSizeWithSurface）随预热方案一起停用：
+        // 对冷启动窗口没有收益，反而可能引入额外 resize。
+        // 只负责渲染用的 Surface 绑定；几何正常由 checkConfigBeforeExec 决定。
         mXserviceWrapper.raiseWindow(mAttribute.getXID());
         InputManager.getInstance().setFocusView(getLorieView());
         serviceWindowChange(
@@ -1116,11 +1489,53 @@ public class MainActivity extends Activity {
                 mAttribute.getWindowPtr(),
                 mAttribute.getXID()
         );
+        FdeBench.surfaceBound(mAttribute.getXID());
+        if (benchStartMs > 0) {
+            android.util.Log.d("FdeBench", "bound xid=" + Long.toHexString(mAttribute.getXID())
+                    + " path=" + benchPath + " total=" + (System.currentTimeMillis() - benchStartMs) + "ms");
+            benchStartMs = 0;
+        }
         needSurface = false;
     }
 
+    /**
+     * 内容尺寸对账：surface 的真实宽高和任务内容区差超过阈值时，用 resizeTask 修正任务。
+     *
+     * <p>只处理"任务比内容小/大很多"的情况，避免和正常的双向同步打架；位置保持任务当前位置。
+     */
+    private void reconcileTaskSizeWithSurface(int width, int height) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        final int contentW = mWindowRect.width();
+        final int contentH = mWindowRect.height();
+        if (Math.abs(contentW - width) <= 4 && Math.abs(contentH - height) <= 4) {
+            return;
+        }
+        Rect rect = new Rect(mWindowRect.left, mWindowRect.top,
+                mWindowRect.left + width, mWindowRect.top + height);
+        FLog.a("window", getWindowId(), "reconcileTaskSize surface=" + width + "x" + height
+                + " content=" + contentW + "x" + contentH + " -> resizeTask " + rect);
+        try {
+            ActivityTaskManager taskManager =
+                    (ActivityTaskManager) getSystemService("activity_task");
+            taskManager.resizeTask(getTaskId(), rect);
+            updateAttribueOnly(rect);
+        } catch (Throwable t) {
+            FLog.a("window", getWindowId(), "reconcileTaskSize failed: " + t);
+        }
+    }
+
     private void serviceWindowChange(Surface sfc, float x, float y, float w, float h, int index, long pWin, long window) {
-        if(mXserviceWrapper == null){
+        if (mXserviceWrapper == null) {
+            return;
+        }
+        if (window == 0) {
+            // 预热宿主还没有 XID 可绑：先把 surface 存下来，claim 时立刻用上，
+            // 避免把 surface 绑到一个不存在的窗口 0 上。
+            if (sfc != null && sfc.isValid()) {
+                warmSurface = sfc;
+            }
             return;
         }
         if(sfc != null && (w !=-1 && h != -1)){
@@ -1132,6 +1547,13 @@ public class MainActivity extends Activity {
         }
 
         FLog.k("window", getWindowId(), "serviceWindowChange() called with: sfc = [" + sfc + "], x = [" + x + "], y = [" + y + "], w = [" + w + "], h = [" + h + "], index = [" + index + "], mTaskState = [" + mTaskState + "], window = [" + Long.toHexString(window) + "]");
+        if (window != 0 && sfc != null && sfc.isValid() && w > 0 && h > 0 && benchStartMs > 0) {
+            final long clickTs = FdeBench.consumeClick();
+            android.util.Log.d("FdeBench", "bound xid=" + Long.toHexString(window)
+                    + " path=" + benchPath + " total=" + (System.currentTimeMillis() - benchStartMs) + "ms"
+                    + (clickTs > 0 ? " clickTotal=" + (System.currentTimeMillis() - clickTs) + "ms" : ""));
+            benchStartMs = 0;
+        }
         mXserviceWrapper.windowChanged(sfc, x, y, w, h, index, pWin, window);
     }
 
