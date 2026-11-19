@@ -40,3 +40,4 @@ github.properties
 
 *.cxx
 app/.cxx/*
+/app/versionc/release/*
