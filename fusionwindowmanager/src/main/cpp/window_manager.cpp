@@ -2446,8 +2446,16 @@ int WindowManager::unmapWindow(long window)
 
 int WindowManager::mapWindow(long window)
 {
+    logd("mapWindow %lx ", window);
     int ret = False;
     ret = XMapWindow(display_, window);
+    for (const auto &pair : clients_)
+    {
+        if (pair.second == window)
+        {
+            ret = XMapWindow(display_, pair.first);
+        }
+    }
     XSync(display_, False);
     return ret;
 }

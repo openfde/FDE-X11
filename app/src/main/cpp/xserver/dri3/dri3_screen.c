@@ -145,7 +145,7 @@ dri3_fd_from_pixmap(PixmapPtr pixmap, CARD16 *stride, CARD32 *size)
     }
 
     *stride = strides[0];
-    *size = size[0];
+    *size = strides[0] * pixmap->drawable.height;
     return fds[0];
 }
 

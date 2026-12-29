@@ -483,7 +483,8 @@ static void lorieTimerCallback(int fd, unused int r, void *arg) {
 //    logd("lorieTimerCallback");
     char dummy[8];
     read(fd, dummy, 8);
-    if (renderer_should_redraw() && RegionNotEmpty(DamageRegion(pvfb->damage))) {
+    if (renderer_should_redraw() &&
+        (RegionNotEmpty(DamageRegion(pvfb->damage)) || renderer_has_pending())) {
 //        logd("RegionNotEmpty");
         int redrawn = FALSE;
         ScreenPtr pScreen = (ScreenPtr) arg;

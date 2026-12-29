@@ -214,6 +214,14 @@ static JNINativeMethod method_table[] = {
 
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void *reserved){
+    /* Binder threads (XWindowService stubs -> moveWindow/closeWindow/...) issue
+     * Xlib requests on the same Display* that the WM event loop blocks in
+     * inside XNextEvent(). Without XInitThreads() Xlib's internal locks are
+     * no-ops, and under rapid window create/destroy (e.g. APK install) the
+     * event-queue state goes inconsistent until xcb_io.c poll_for_event()
+     * aborts the process. Must run before any other Xlib call in this process. */
+    if (XInitThreads() == 0)
+        loge("JNI_OnLoad: XInitThreads failed, Xlib stays unlocked");
     JNIEnv *env = NULL;
     if (vm->AttachCurrentThread(&env,NULL) == JNI_OK){
         jclass clazz = env->FindClass("com/fde/fusionwindowmanager/WindowManager");
