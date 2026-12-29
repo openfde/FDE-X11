@@ -22,4 +22,13 @@
         <item name="android:background">@color/line_bg</item>
         <item name="android:layout_margin">2dp</item>
     </style>
+
+    <!-- X11 window host activities: the window is fully covered by LorieView
+         content, so this background is never part of the UI. It IS visible
+         through the SurfaceView hole and as the starting-window / task color
+         layer while the task returns to front, where the DayNight light
+         background reads as a white flash. Keep it black. -->
+    <style name="X11HostTheme" parent="@style/AppTheme">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
 </resources>

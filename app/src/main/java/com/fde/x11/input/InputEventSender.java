@@ -159,6 +159,8 @@ public final class InputEventSender {
     }
 
     public void sendMouseWheelEvent(float distanceX, float distanceY) {
+        // LorieView writes to the socket consumed by the X server input thread.
+        // Queueing scroll directly from a Binder thread can delay it until a later event.
         mInjector.sendMouseWheelEvent(distanceX, distanceY);
     }
 

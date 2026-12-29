@@ -494,7 +494,10 @@ public class XWindowService extends Service {
         warmHostFilter.addAction(MainActivity.ACTION_WARM_HOST_READY);
         warmHostFilter.addAction(MainActivity.ACTION_WARM_HOST_LOST);
         warmHostFilter.addAction(MainActivity.ACTION_WARM_HOST_PING);
-        registerReceiver(warmHostReceiver, warmHostFilter, Context.RECEIVER_EXPORTED);
+        // 预热宿主事件都是包内广播（sender/receiver 同 UID 1000）。用 NOT_EXPORTED
+        // 既不影响送达，又避免 BroadcastController.checkBroadcastFromSystem 对每条
+        // WARM_HOST_PING 打 Log.wtf + Throwable 栈（2 个预热宿主每 3 秒约 10 行日志）。
+        registerReceiver(warmHostReceiver, warmHostFilter, Context.RECEIVER_NOT_EXPORTED);
         handler.postDelayed(warmHostRefill, WARM_HOST_REFILL_INTERVAL_MS);
     }
 
@@ -847,7 +850,7 @@ public class XWindowService extends Service {
     }
 
     private void shouldResizeActivity(WindowAttribute attr) {
-        android.util.Log.d("GeometryToken", "msg RESIZE_TASK isMoving=" + attr.getIsMoving()
+        FLog.d("GeometryToken", "msg RESIZE_TASK isMoving=" + attr.getIsMoving()
                 + " req=" + attr.getGeometryRequestId()
                 + " rect=" + attr.getRect());
         statGeometryReports++;
@@ -870,13 +873,13 @@ public class XWindowService extends Service {
                 && Math.abs(last.width() - wanted.width()) <= 2
                 && Math.abs(last.height() - wanted.height()) <= 2) {
             statEchoSkips++;
-            android.util.Log.d("GeometryToken", "same as last resizeTask -> skip, rect=" + wanted);
+            FLog.d("GeometryToken", "same as last resizeTask -> skip, rect=" + wanted);
             return;
         }
         FLog.k(TAG,  attr.getXID(), "shouldResizeActivity attr: " +  attr);
         long token = geometrySeq.incrementAndGet();
         statResizeTasks++;
-        android.util.Log.d("GeometryToken", "send task=" + resize.getTaskId()
+        FLog.d("GeometryToken", "send task=" + resize.getTaskId()
                 + " rect=" + wanted + " token=" + token + " isMoving=" + attr.getIsMoving()
                 + " last=" + last);
         lastSentResizeRects.put(attr.getXID(), new Rect(wanted));
@@ -884,7 +887,7 @@ public class XWindowService extends Service {
     }
 
     private void shouldMoveActivity(WindowAttribute attr) {
-        android.util.Log.d("GeometryToken", "msg MOVE_TASK isMoving=" + attr.getIsMoving()
+        FLog.d("GeometryToken", "msg MOVE_TASK isMoving=" + attr.getIsMoving()
                 + " rect=" + attr.getRect());
         statGeometryReports++;
         WindowAttribute resize = WindowManager.existTaskMap.get(attr.getXID());
@@ -910,12 +913,12 @@ public class XWindowService extends Service {
                 if (attr.getGeometryRequestId() != 0) {
                     // 同上：Android 自己那次 configureWindow 的回声，不用再 resizeTask
                     statEchoSkips++;
-                    android.util.Log.d("GeometryToken", "geometry echo req=" + attr.getGeometryRequestId()
+                    FLog.d("GeometryToken", "geometry echo req=" + attr.getGeometryRequestId()
                             + " -> skip resizeTask, rect=" + attr.getRect());
                 } else {
                     long token = geometrySeq.incrementAndGet();
                         statResizeTasks++;
-                        android.util.Log.d("GeometryToken", "send task=" + resize.getTaskId()
+                        FLog.d("GeometryToken", "send task=" + resize.getTaskId()
                                 + " rect=" + rect + " token=" + token + " isMoving=" + attr.getIsMoving());
                         taskManager.resizeTask(resize.getTaskId(), rect, token);
                 }
@@ -924,7 +927,7 @@ public class XWindowService extends Service {
     }
 
     private void shouldWindowManagerFinishActivity(WindowAttribute attr) {
-        Log.d(TAG, "shouldWindowManagerFinishActivity() called with: attr = [" + attr + "]");
+        FLog.d(TAG, "shouldWindowManagerFinishActivity() called with: attr = [" + attr + "]");
         if (attr.getWindowPtr() == 0) {
             return;
         }
@@ -947,7 +950,7 @@ public class XWindowService extends Service {
     }
 
     private void shouldWindowManagerFinishActivity(long xid) {
-        Log.d(TAG, "shouldWindowManagerFinishActivity() called with: xid = [" + Long.toHexString(xid) + "]");
+        FLog.d(TAG, "shouldWindowManagerFinishActivity() called with: xid = [" + Long.toHexString(xid) + "]");
         if (shouldDestroyMap.get(xid) != null) {
             WindowAttribute attr = shouldDestroyMap.get(xid);
             shouldWindowManagerFinishActivity(attr);
@@ -1011,7 +1014,7 @@ public class XWindowService extends Service {
         intent.putExtra(X_WINDOW_INDEX, attr.getIndex());
         intent.putExtra(X_WINDOW_PWIN, attr.getWindowPtr());
         intent.putExtra(X_WINDOW_WINDOW, attr.getXID());
-        sendBroadcast(intent);
+        sendBroadcastAsUser(intent, UserHandle.ALL);
     }
 
     private void updateSystrayAndTip(WindowAttribute attr, int type) {
@@ -1171,11 +1174,11 @@ public class XWindowService extends Service {
 //        intent.setPackage(targetPackage);
         intent.putExtra(X_MAIN_WINDOW_SIZE, size);
         intent.putExtra(X_CLIENT_SIZE, Xserver.X_ClientNum > 0 ? Xserver.X_ClientNum - 1 : 0);
-        sendBroadcast(intent);
+        sendBroadcastAsUser(intent, UserHandle.ALL);
     }
 
     private void sendBroadcastConfigureWidget(WindowAttribute attr) {
-        sendBroadcast(windowEventIntent(CONFIGURE_WIDGET_FROM_X, getPackageName(), attr, null));
+        sendBroadcastAsUser(windowEventIntent(CONFIGURE_WIDGET_FROM_X, getPackageName(), attr, null), UserHandle.ALL);
     }
 
     private void insetsIntoScreenWithHeight(WindowAttribute attr, int decorHeight, boolean withNavi) {
@@ -1258,7 +1261,7 @@ public class XWindowService extends Service {
         } else {
             return;
         }
-        sendBroadcast(windowEventIntent(action, getPackageName(), attr, property));
+        sendBroadcastAsUser(windowEventIntent(action, getPackageName(), attr, property), UserHandle.ALL);
     }
 
     /**
@@ -1284,7 +1287,7 @@ public class XWindowService extends Service {
                 }
             }
             statConfigureBroadcasts++;
-            sendBroadcast(windowEventIntent(CONFIGURE_ACTIVITY_FROM_X, getPackageName(), attr, null));
+            sendBroadcastAsUser(windowEventIntent(CONFIGURE_ACTIVITY_FROM_X, getPackageName(), attr, null), UserHandle.ALL);
         }, DESTROY_ACTIVITY_DELAY);
     }
 
@@ -1301,7 +1304,7 @@ public class XWindowService extends Service {
             intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
             intent.putExtra(ACTION_X_WINDOW_PROPERTY, attr.getProperty());
             propertyHashMap.put(attr.getXID(), attr.getProperty());
-            sendBroadcast(intent);
+            sendBroadcastAsUser(intent, UserHandle.ALL);
         } else {
             Property property = propertyHashMap.get(attr.getXID());
             if (property == null || property.getTransientfor() == 0) {
@@ -1314,7 +1317,7 @@ public class XWindowService extends Service {
             intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
             intent.putExtra(ACTION_X_WINDOW_PROPERTY, attr.getProperty());
             propertyHashMap.remove(attr.getXID(), attr.getProperty());
-            sendBroadcast(intent);
+            sendBroadcastAsUser(intent, UserHandle.ALL);
         }
     }
 
@@ -1358,7 +1361,7 @@ public class XWindowService extends Service {
             Intent intent = new Intent(DESTROY_ACTIVITY_FROM_X);
             intent.setPackage(targetPackage);
             intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
-            sendBroadcast(intent);
+            sendBroadcastAsUser(intent, UserHandle.ALL);
         }, DESTROY_ACTIVITY_DELAY);
     }
 
@@ -1399,7 +1402,7 @@ public class XWindowService extends Service {
         intent.setPackage(getPackageName());
         intent.putExtra(ACTION_X_WINDOW_ATTRIBUTE, attr);
         intent.putExtra(ACTION_X_WINDOW_PROPERTY, property);
-        sendBroadcast(intent);
+        sendBroadcastAsUser(intent, UserHandle.ALL);
     }
 
     private void restartWindowForTypeChange(WindowAttribute attr, Property property, Class cls, float decorHeight) {
@@ -1476,7 +1479,7 @@ public class XWindowService extends Service {
             Method method = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
             method.invoke(options, 5); // change to freeform mode
         } catch (Exception e) {
-            e.printStackTrace();
+            FLog.e(TAG, "setLaunchWindowingMode failed: " + e);
         }
         intent.putExtra(X_WINDOW_ATTRIBUTE, attr);
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

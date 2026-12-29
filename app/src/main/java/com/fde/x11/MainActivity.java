@@ -68,6 +68,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import android.os.UserHandle;
 import android.preference.PreferenceManager;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
@@ -216,6 +217,9 @@ public class MainActivity extends Activity {
     private boolean killSelf;
     // 窗口类型/装饰变化触发的重启：销毁时保留 X 窗口
     private boolean mRestartingForTypeChange;
+    // 窗口被隐藏/最小化时，我们主动把 X frame/client 窗口 unmap 掉，
+    // 阻止 X 客户端继续渲染；onStart 恢复可见时再 map 回来。
+    private boolean mXWindowUnmapped;
     private Rect mConfigureRect;
     // 本窗口是否已经做过一次"解除 X 侧最大化"。见 checkConfigBeforeExec 里的说明。
     private boolean mXMaximizeCleared;
@@ -266,13 +270,13 @@ public class MainActivity extends Activity {
     private final Runnable warmHostPing = new Runnable() {
         @Override
         public void run() {
-            if (!warmHost || !warmReadyReported) {
+            if (!warmHost || !warmReadyReported || isFinishing() || isDestroyed()) {
                 return;
             }
             Intent intent = new Intent(ACTION_WARM_HOST_PING);
             intent.setPackage(getPackageName());
             intent.putExtra(EXTRA_WARM_TASK_ID, getTaskId());
-            sendBroadcast(intent);
+            sendBroadcastAsUser(intent, UserHandle.ALL);
             handler.postDelayed(this, WARM_HOST_PING_INTERVAL_MS);
         }
     };
@@ -327,7 +331,7 @@ public class MainActivity extends Activity {
         intent.setPackage(getPackageName());
         intent.putExtra(EXTRA_WARM_TASK_ID, getTaskId());
         intent.putExtra(EXTRA_WARM_KIND, warmHostKind());
-        sendBroadcast(intent);
+        sendBroadcastAsUser(intent, UserHandle.ALL);
         FLog.a("warm", getWindowId(), "notify ready task=" + getTaskId());
         // 心跳续期：进程被杀/任务被系统回收后 XWindowService 能通过 TTL 把这条
         // 记录丢掉，避免下次拿着一个已经死掉的 taskId 去 setLaunchTaskId（那样
@@ -337,6 +341,10 @@ public class MainActivity extends Activity {
     }
 
     private void notifyWarmHostLost() {
+        // 宿主销毁后必须停掉心跳，否则 Handler 里排队的心跳会一直自我续期，
+        // 每次销毁的预热宿主都留下一个永久的 3s 广播定时器（实测泄漏过 3 个）。
+        handler.removeCallbacks(warmHostPing);
+        warmHost = false;
         if (!warmReadyReported) {
             return;
         }
@@ -344,7 +352,7 @@ public class MainActivity extends Activity {
         intent.setPackage(getPackageName());
         intent.putExtra(EXTRA_WARM_TASK_ID, getTaskId());
         intent.putExtra(EXTRA_WARM_KIND, warmHostKind());
-        sendBroadcast(intent);
+        sendBroadcastAsUser(intent, UserHandle.ALL);
         FLog.a("warm", getWindowId(), "notify lost task=" + getTaskId());
     }
 
@@ -415,7 +423,7 @@ public class MainActivity extends Activity {
                     attr.getWidth(), attr.getHeight(), attr.getIndex(),
                     attr.getWindowPtr(), attr.getXID());
             if (benchStartMs > 0) {
-                android.util.Log.d("FdeBench", "bound xid=" + Long.toHexString(attr.getXID())
+                FLog.d("FdeBench", "bound xid=" + Long.toHexString(attr.getXID())
                         + " path=" + benchPath + " total=" + (System.currentTimeMillis() - benchStartMs) + "ms");
                 benchStartMs = 0;
             }
@@ -531,6 +539,17 @@ public class MainActivity extends Activity {
         AppUtils.updateSystemAttr(dm.widthPixels, dm.heightPixels);
         mSystemInsetTop = DECOR_CAPTION_HEIGHT;
         initXParams();
+        if (mAttribute == null) {
+            // 系统恢复任务/异常启动可能只带 component（Intent extras 丢失），
+            // 得到既不是预热宿主、也没有 X 窗口属性的空壳 Activity。
+            // 这种宿主以前会继续 initEvent() 注册广播接收器并常驻进程，
+            // 等收到 action_modaled 等广播时解引用 mAttribute 直接 NPE，
+            // 拖垮整个 com.fde.x11 进程、所有 X 窗口一起消失。
+            // 直接结束，不注册任何监听，也不创建 Surface。
+            Log.e(TAG, "onCreate: missing X_WINDOW_ATTRIBUTE, finish ghost host");
+            finish();
+            return;
+        }
         // 窗口创建时无条件设置一次任务描述。
         // dock（taskplugin 的 DockAppsProvider）用 taskDescription.label 区分 X11 窗口：
         //   val label = info.taskDescription?.label ?: return@forEach
@@ -552,6 +571,7 @@ public class MainActivity extends Activity {
             // 在这里就登记：launch-behind 的任务不一定会走到 onResume，
             // 只在 onResume 登记会导致池子永远填不满。
             notifyWarmHostReady();
+            mHostInitialized = true;
             return;
         }
 
@@ -559,7 +579,11 @@ public class MainActivity extends Activity {
         if(!captionShowing){
             mFrameworkOperations.hideDecorCaptionView(this);
         }
+        mHostInitialized = true;
     }
+
+    /** onCreate 是否走完了 initView()/initEvent()；幽灵宿主提前 finish 时为 false。 */
+    private boolean mHostInitialized;
 
     private void broadcastTaskId(boolean isAdd){
         if (mAttribute == null) {
@@ -578,7 +602,7 @@ public class MainActivity extends Activity {
             intent.putExtra(WINDOW_ABOUT_TASK_ID, mAttribute.getXID());
             intent.putExtra(ATTR_ABOUT_WINDOW, mAttribute);
         }
-        sendBroadcast(intent);
+        sendBroadcastAsUser(intent, UserHandle.ALL);
     }
 
     private void initXParams() {
@@ -730,7 +754,7 @@ public class MainActivity extends Activity {
             if (icon != null) {
                 intent.putExtra("icon", icon);
             }
-            sendBroadcast(intent);
+            sendBroadcastAsUser(intent, UserHandle.ALL);
             FLog.a(TAG, "broadcast task description updated, icon=" + (icon != null));
         } catch (Throwable t) {
             FLog.a(TAG, "broadcast task description failed: " + t);
@@ -867,6 +891,10 @@ public class MainActivity extends Activity {
                     } catch (Exception e) {
                         Log.e(TAG, "serviceWindowChange Exception: " + e);
                     }
+                    // 隐藏恢复时如果 onStart 时 Surface 还没就绪，这里绑定完成后补 map X 窗口
+                    if (mXWindowUnmapped) {
+                        mapXWindow();
+                    }
                 }
             }
 
@@ -897,6 +925,9 @@ public class MainActivity extends Activity {
                             }
                         } catch (Exception e) {
                             Log.e(TAG, "serviceWindowChange Exception: " + e);
+                        }
+                        if (mXWindowUnmapped) {
+                            mapXWindow();
                         }
                     }
                 }
@@ -969,6 +1000,12 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         FLog.a("lifecycle", getWindowId(), "onstart");
+        // 从最小化/后台/不可见状态恢复：先重绑 FDE Surface 清掉 discard，
+        // 再 map X 窗口；这样客户端收到 MapNotify 后的首帧会被接收并渲染，
+        // 不会因为 attr 还处于 discard 状态被丢掉导致恢复后白屏/空白。
+        if (mXWindowUnmapped && mAttribute != null && !mRestartingForTypeChange && !isWarmPlaceholder()) {
+            restoreHiddenWindowIfNeeded();
+        }
     }
 
     @Override
@@ -1024,7 +1061,7 @@ public class MainActivity extends Activity {
         if(mFrameworkOperations != null){
             handler.postDelayed(()->{
                 mTaskState = mFrameworkOperations.getTaskState();
-                Log.d(TAG, "onConfigurationChanged() called with: mTaskState = [" + mTaskState + "]");
+                FLog.d(TAG, "onConfigurationChanged() called with: mTaskState = [" + mTaskState + "]");
                 if(mTaskState == 0 || mTaskState == 1){
                     mWindowingMode = 5;
                     if(mXserviceWrapper != null){
@@ -1117,8 +1154,10 @@ public class MainActivity extends Activity {
             serviceWindowChange(getLorieView().getHolder().getSurface(),
                     0, 0,-1, -1,
                     mAttribute.getIndex(),mAttribute.getWindowPtr(), mAttribute.getXID());
+            // 仅解绑 FDE Surface 只能停掉 FDE 渲染，X 客户端（如 ZCode/Electron）
+            // 仍会继续提交帧、跑 GPU；把 X 窗口 unmap 掉才能让客户端真正停下来。
+            unmapXWindowForHost();
         }
-//        unmapXWindow();
     }
 
     @Override
@@ -1130,6 +1169,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        // 清理所有 post 到主线程的延时任务（预热心跳、认领 nudge、surface 重试等），
+        // 否则已销毁的 Activity 仍会被 Handler 持有并继续回调。
+        handler.removeCallbacksAndMessages(null);
+        if (!mHostInitialized) {
+            FLog.k(TAG, "onDestroy: ghost host (onCreate finished early)");
+            return;
+        }
         // 预热宿主的 mAttribute 是 xid=0 的占位，走 closeXWindow 会误关窗口 0，
         // 也不该广播 task 移除（它从来没进过 dock）
         final boolean wasWarm = isWarmPlaceholder();
@@ -1243,7 +1289,7 @@ public class MainActivity extends Activity {
         mCallbackAppBounds = appBounds;
         mCallbackSource = source;
         mCallbackToken = geometryToken;
-        android.util.Log.d("GeometryToken", "task=" + getTaskId()
+        FLog.d("GeometryToken", "task=" + getTaskId()
                 + " bounds=" + bounds + " app=" + appBounds
                 + " source=" + source + " token=" + geometryToken);
     }
@@ -1269,7 +1315,7 @@ public class MainActivity extends Activity {
                 // 去抖记录必须清掉：否则"恢复后的几何"可能和更早的普通窗口几何相同，
                 // 被误判为重复推送而跳过，表现为恢复后内容不刷新（mate-terminal 的现象）。
                 mLastPushedGeometry = null;
-                android.util.Log.d("GeometryToken", "fullscreen changed -> reset push cache, fullscreen="
+                FLog.d("GeometryToken", "fullscreen changed -> reset push cache, fullscreen="
                         + isFullscreen);
             }
             boolean isFreeform = TextUtils.equals(windowingMode, "freeform");
@@ -1412,21 +1458,82 @@ public class MainActivity extends Activity {
 
     private void unmapXWindow() {
         FLog.a("window", getWindowId(), "unmapXWindow");
-        if(mXserviceWrapper != null){
+        if(mXserviceWrapper != null && mAttribute != null && !mXWindowUnmapped){
             WindowAttribute a = mAttribute;
             mXserviceWrapper.windowChanged(null, a.getOffsetX(),
                     a.getOffsetY(), a.getWidth(), a.getHeight(), a.getIndex(),
                     a.getWindowPtr(), a.getXID());
-            mXserviceWrapper.unmapWindow(a.getIndex(), a.getWindowPtr(), a.getXID());
+            unmapXWindowForHost();
         }
     }
 
-    private void mapXWindow() {
-        FLog.a("window", getWindowId(), "unmapXWindow");
-        if(mXserviceWrapper != null){
-            WindowAttribute a = mAttribute;
-            mXserviceWrapper.mapWindow(a.getIndex(), a.getWindowPtr(), a.getXID());
+    /** unmap X 客户端窗口（以及它所在的 frame），让 X 客户端停止提交帧。 */
+    private void unmapXWindowForHost() {
+        if (mXserviceWrapper == null || mAttribute == null || mXWindowUnmapped) {
+            return;
         }
+        WindowAttribute a = mAttribute;
+        long frame = a.getXID();
+        long client = a.getWindow();
+        // XID 是 android_frame；window/child 是真正绘制内容的客户端窗口。
+        // 两个都要 unmap：只 unmap frame 时客户端可能仍保持自己的 map 状态继续渲染。
+        if (client != 0 && client != frame) {
+            mXserviceWrapper.unmapWindow(a.getIndex(), a.getWindowPtr(), client);
+        }
+        if (frame != 0) {
+            mXserviceWrapper.unmapWindow(a.getIndex(), a.getWindowPtr(), frame);
+        }
+        mXWindowUnmapped = true;
+        FLog.a("window", getWindowId(), "unmapXWindowForHost frame:" + Long.toHexString(frame)
+                + " client:" + Long.toHexString(client));
+    }
+
+    private void mapXWindow() {
+        FLog.a("window", getWindowId(), "mapXWindow");
+        if(mXserviceWrapper != null && mAttribute != null && mXWindowUnmapped){
+            WindowAttribute a = mAttribute;
+            long frame = a.getXID();
+            long client = a.getWindow();
+            if (frame != 0) {
+                mXserviceWrapper.mapWindow(a.getIndex(), a.getWindowPtr(), frame);
+            }
+            if (client != 0 && client != frame) {
+                mXserviceWrapper.mapWindow(a.getIndex(), a.getWindowPtr(), client);
+            }
+            mXWindowUnmapped = false;
+        }
+    }
+
+    /**
+     * 恢复可见：先重绑 FDE Surface（清 discard），再 map X frame/client。
+     * 如果 Surface 还没就绪就先保持 X 窗口 unmapped，等 surfaceChanged 重绑后再 map。
+     */
+    private void restoreHiddenWindowIfNeeded() {
+        if (!mXWindowUnmapped || mAttribute == null || mXserviceWrapper == null
+                || mRestartingForTypeChange || isWarmPlaceholder()) {
+            return;
+        }
+        if (!rebindSurfaceForVisible()) {
+            return;
+        }
+        mapXWindow();
+    }
+
+    /** 恢复可见时主动按当前几何重绑 FDE Surface；复用已有 layer tree，不会重建层。 */
+    private boolean rebindSurfaceForVisible() {
+        LorieView view = getLorieView();
+        if (mAttribute == null || mXserviceWrapper == null || mRestartingForTypeChange
+                || isWarmPlaceholder() || view == null) {
+            return false;
+        }
+        Surface surface = view.getHolder().getSurface();
+        if (surface == null || !surface.isValid()) {
+            return false;
+        }
+        serviceWindowChange(surface, mAttribute.getOffsetX(), mAttribute.getOffsetY(),
+                mAttribute.getWidth(), mAttribute.getHeight(),
+                mAttribute.getIndex(), mAttribute.getWindowPtr(), mAttribute.getXID());
+        return true;
     }
 
     private void closeXWindow() {
@@ -1491,7 +1598,7 @@ public class MainActivity extends Activity {
         );
         FdeBench.surfaceBound(mAttribute.getXID());
         if (benchStartMs > 0) {
-            android.util.Log.d("FdeBench", "bound xid=" + Long.toHexString(mAttribute.getXID())
+            FLog.d("FdeBench", "bound xid=" + Long.toHexString(mAttribute.getXID())
                     + " path=" + benchPath + " total=" + (System.currentTimeMillis() - benchStartMs) + "ms");
             benchStartMs = 0;
         }
@@ -1549,7 +1656,7 @@ public class MainActivity extends Activity {
         FLog.k("window", getWindowId(), "serviceWindowChange() called with: sfc = [" + sfc + "], x = [" + x + "], y = [" + y + "], w = [" + w + "], h = [" + h + "], index = [" + index + "], mTaskState = [" + mTaskState + "], window = [" + Long.toHexString(window) + "]");
         if (window != 0 && sfc != null && sfc.isValid() && w > 0 && h > 0 && benchStartMs > 0) {
             final long clickTs = FdeBench.consumeClick();
-            android.util.Log.d("FdeBench", "bound xid=" + Long.toHexString(window)
+            FLog.d("FdeBench", "bound xid=" + Long.toHexString(window)
                     + " path=" + benchPath + " total=" + (System.currentTimeMillis() - benchStartMs) + "ms"
                     + (clickTs > 0 ? " clickTotal=" + (System.currentTimeMillis() - clickTs) + "ms" : ""));
             benchStartMs = 0;
@@ -1899,6 +2006,17 @@ public class MainActivity extends Activity {
         detectEventEditText.setFocusableInTouchMode(true);
     }
 
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event != null && event.getActionMasked() == MotionEvent.ACTION_SCROLL && mInputHandler != null) {
+            LorieView lorieView = getLorieView();
+            if (lorieView != null && lorieView.getParent() instanceof View) {
+                return mInputHandler.handleTouchEvent((View) lorieView.getParent(), lorieView, event);
+            }
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     public LorieView getLorieView() {
         return findViewById(R.id.lorieView);
     }
@@ -2027,6 +2145,19 @@ public class MainActivity extends Activity {
 
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (intent == null) {
+                return;
+            }
+            try {
+                handleXserverAction(intent);
+            } catch (Throwable t) {
+                // 广播发往整个 com.fde.x11 包，所有宿主都会收到；单个宿主的状态/数据
+                // 异常绝不能抛到主线程把整个进程（连同全部 X 窗口宿主）一起带走。
+                Log.e(TAG, "XserverActionReceiver failed action=" + intent.getAction(), t);
+            }
+        }
+
+        private void handleXserverAction(Intent intent) {
             if (ACTION_START.equals(intent.getAction())
                     && mXserviceWrapper != null
                     && !mClientConnected) {
@@ -2044,7 +2175,7 @@ public class MainActivity extends Activity {
             } else if (ACTION_STOP.equals(intent.getAction())) {
                 finishAffinity();
             } else if (ACTION_PREFERENCES_CHANGED.equals(intent.getAction())) {
-                Log.v(TAG, "preference: " + intent.getStringExtra("key"));
+                FLog.d(TAG, "preference: " + intent.getStringExtra("key"));
             } else if (DESTROY_ACTIVITY_FROM_X.equals(intent.getAction())) {
                 WindowAttribute attr = intent.getParcelableExtra(ACTION_X_WINDOW_ATTRIBUTE);
                 FLog.a("event", "DESTROY_ACTIVITY_FROM_X: attr = [" + attr + "], mAttribute = [" + mAttribute + "]");
@@ -2073,7 +2204,7 @@ public class MainActivity extends Activity {
                         Method method = ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class);
                         method.invoke(options, 5); // change to freeform mode
                     } catch (Exception e) {
-                        e.printStackTrace();
+                        FLog.e(TAG, "setLaunchWindowingMode failed: " + e);
                     }
                     actIntent.putExtra(X_WINDOW_ATTRIBUTE, attr);
                     actIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -2119,7 +2250,8 @@ public class MainActivity extends Activity {
             }else if(MODALED_ACTION_ACTIVITY_FROM_X.equals(intent.getAction())){
                 WindowAttribute attr = intent.getParcelableExtra(ACTION_X_WINDOW_ATTRIBUTE);
                 Property property = intent.getParcelableExtra(ACTION_X_WINDOW_PROPERTY);
-                if(attr != null && property != null && property.getTransientfor() == mAttribute.getXID()){
+                if(mAttribute != null && attr != null && property != null
+                        && property.getTransientfor() == mAttribute.getXID()){
                     FLog.a("event", getWindowId(), "onReceive: "  +
                             "MODALED_ACTION_ACTIVITY_FROM_X"  + " property:" + property);
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -2129,7 +2261,7 @@ public class MainActivity extends Activity {
                 }
             } else if(UNMODALED_ACTION_ACTIVITY_FROM_X.equals(intent.getAction())){
                 WindowAttribute attr = intent.getParcelableExtra(ACTION_X_WINDOW_ATTRIBUTE);
-                if(attr != null ){
+                if(mAttribute != null && attr != null ){
                     FLog.a("event", getWindowId(), "onReceive: "  +
                             "UNMODALED_ACTION_ACTIVITY_FROM_X"  + " attr:" + attr);
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -2158,13 +2290,13 @@ public class MainActivity extends Activity {
                 WindowAttribute attr = intent.getParcelableExtra(ACTION_X_WINDOW_ATTRIBUTE);
                 FLog.a("event", getWindowId(), "onReceive: "  +
                         "CONFIGURE_ACTIVITY_FROM_X"  + " attr:" + attr);
-                if (mAttribute != null && mAttribute.getXID() == attr.getXID() && !isFullscreen)
+                if (mAttribute != null && attr != null && mAttribute.getXID() == attr.getXID() && !isFullscreen)
                 {
                     mConfigureRect = attr.getRect();
 //                    if(!mInputHandler.isTouching()){
                     configureFromX();
 //                    }
-                } else if(isFullscreen && mAttribute != null && mAttribute.getXID() == attr.getXID()
+                } else if(isFullscreen && mAttribute != null && attr != null && mAttribute.getXID() == attr.getXID()
                         && mXserviceWrapper != null){
                     mXserviceWrapper.configureWindow(mAttribute.getWindowPtr(), mAttribute.getXID(),
                             (int) mAttribute.getOffsetX(), (int) mAttribute.getOffsetY(),
@@ -2174,25 +2306,31 @@ public class MainActivity extends Activity {
                 WindowAttribute attr = intent.getParcelableExtra(ACTION_X_WINDOW_ATTRIBUTE);
                 FLog.a("event", getWindowId(), "onReceive: "  +
                         "CONFIGURE_WIDGET_FROM_X"  + " attr:" + attr);
-                if(!mFloatViews.containsKey(attr.getXID())){
+                if(attr == null || !mFloatViews.containsKey(attr.getXID())){
                     return;
                 }
                 View view = mFloatViews.get(attr.getXID());
+                if(view == null){
+                    return;
+                }
                 LorieView floatView = view.findViewById(R.id.widget_view);
                 WindowAttribute attribute = floatView.getAttribute();
-                if(!attr.isSameCoordinate(attribute)){
+                if(attribute == null || !attr.isSameCoordinate(attribute)){
                     updateFloatView(attr, view);
                 }
             }  else if(START_VIEW_FROM_X.equals(intent.getAction())){
                 WindowAttribute attr = intent.getParcelableExtra(ACTION_X_WINDOW_ATTRIBUTE);
                 Property prop = intent.getParcelableExtra(ACTION_X_WINDOW_PROPERTY);
-                long transientfor = Objects.requireNonNull(prop).getTransientfor();
-                long taskTo = Objects.requireNonNull(attr).getTaskTo();
+                if(mAttribute == null || attr == null || prop == null){
+                    return;
+                }
+                long transientfor = prop.getTransientfor();
+                long taskTo = attr.getTaskTo();
                 FLog.a("event", getWindowId(), "onReceive: "  +
                         "START_VIEW_FROM_X"  + " attr:" + attr + " prop:" + prop);
                 // WM_TRANSIENT_FOR 指向的是客户端的顶层窗口（如 ToDesk 的 0x800003），
                 // 而我们托管的是 WM 给的 frame（0x200004），所以两边都要比。
-                if(transientfor == Objects.requireNonNull(mAttribute).getXID()
+                if(transientfor == mAttribute.getXID()
                         || transientfor == mAttribute.getWindow()
                         || taskTo == mAttribute.getXID()
                         || taskTo == mAttribute.getWindow()){
@@ -2211,10 +2349,10 @@ public class MainActivity extends Activity {
                         "WINDOW_ACTION_MAXIMIZED change"  + " windowID:" + windowID +
                         " action:" + intent.getAction() );
                 if(mAttribute != null && windowID == mAttribute.getXID()){
-                    Log.d(TAG, "fullscreen_debug MAXIMIZED action:" + intent.getAction() + " match, updateWmStateInner");
+                    FLog.d(TAG, "fullscreen_debug MAXIMIZED action:" + intent.getAction() + " match, updateWmStateInner");
                     updateWmStateInner(intent.getAction());
                 } else {
-                    Log.d(TAG, "fullscreen_debug MAXIMIZED action:" + intent.getAction() + " ignored, windowID:" + Long.toHexString(windowID));
+                    FLog.d(TAG, "fullscreen_debug MAXIMIZED action:" + intent.getAction() + " ignored, windowID:" + Long.toHexString(windowID));
                 }
             } else if(WINDOW_ACTION_MINIMIZE_ACTION.equals(intent.getAction())){
                 long windowID = intent.getLongExtra(WINDOW_ACTION_KEY_WINDOWID, -1);
@@ -2230,7 +2368,7 @@ public class MainActivity extends Activity {
                         "WINDOW_ACTION_FULLSCREEN change"  + " windowID:" + windowID +
                         " action:" + intent.getAction() );
                 if(mAttribute != null && windowID == mAttribute.getXID()){
-                    Log.d(TAG, "fullscreen_debug FULLSCREEN match mXID:" + Long.toHexString(mAttribute.getXID()) + ", updateWmStateInner");
+                    FLog.d(TAG, "fullscreen_debug FULLSCREEN match mXID:" + Long.toHexString(mAttribute.getXID()) + ", updateWmStateInner");
                     updateWmStateInner(intent.getAction());
 //                    handler.postDelayed(() -> {
 //                        if(mFrameworkOperations != null) {
@@ -2239,7 +2377,7 @@ public class MainActivity extends Activity {
 //                        }
 //                    }, 1000);
                 } else {
-                    Log.d(TAG, "fullscreen_debug FULLSCREEN ignored windowID:" + Long.toHexString(windowID)
+                    FLog.d(TAG, "fullscreen_debug FULLSCREEN ignored windowID:" + Long.toHexString(windowID)
                             + " mXID:" + (mAttribute != null ? Long.toHexString(mAttribute.getXID()) : "null"));
                 }
             }
@@ -2247,7 +2385,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateWmStateInner(String action) {
-        Log.d(TAG, "fullscreen_debug updateWmStateInner action:" + action
+        FLog.d(TAG, "fullscreen_debug updateWmStateInner action:" + action
                 + " mTaskState:" + mTaskState + " mWmStateAction:" + mWmStateAction);
         // op=4 是"切换"语义：方向完全取决于此刻 task 是不是最大化。
         // 用缓存的 mTaskState 判定会被中间态骗到（现场：还原动作刚落地、缓存还是 1，
@@ -2256,33 +2394,33 @@ public class MainActivity extends Activity {
                 || WINDOW_ACTION_MAXIMIZED_ACTION.equals(action)) {
             if (mFrameworkOperations != null) {
                 int freshState = mFrameworkOperations.getTaskState();
-                Log.d(TAG, "fullscreen_debug updateWmStateInner fresh taskState:" + freshState
+                FLog.d(TAG, "fullscreen_debug updateWmStateInner fresh taskState:" + freshState
                         + " (cached:" + mTaskState + ")");
                 mTaskState = freshState;
             }
         }
         if(WINDOW_ACTION_MAXIMIZED_REMOVE_ACTION.equals(action) && mTaskState == 0){
-            Log.d(TAG, "fullscreen_debug updateWmStateInner skip (maximize_remove && mTaskState==0)");
+            FLog.d(TAG, "fullscreen_debug updateWmStateInner skip (maximize_remove && mTaskState==0)");
             return;
         }
 
         if (WINDOW_ACTION_MAXIMIZED_ACTION.equals(action) && mTaskState == 1) {
-            Log.d(TAG, "fullscreen_debug updateWmStateInner skip (maximize && mTaskState==1)");
+            FLog.d(TAG, "fullscreen_debug updateWmStateInner skip (maximize && mTaskState==1)");
             return;
         }
 
         if(mFrameworkOperations != null){
             if(WINDOW_ACTION_FULLSCREEN_ACTION.equals(action)){
                 // 只有真正的全屏状态变化（如 WPS PPT 放映）才走 Android 全屏切换（op=2）
-                Log.d(TAG, "fullscreen_debug updateWmStateInner FULLSCREEN call exitFullScreenWindow taskId:" + getTaskId());
+                FLog.d(TAG, "fullscreen_debug updateWmStateInner FULLSCREEN call exitFullScreenWindow taskId:" + getTaskId());
                 mFrameworkOperations.exitFullScreenWindow(this);
             } else {
                 // 最大化/还原走 Android 最大化切换（op=4），不能触发全屏
-                Log.d(TAG, "fullscreen_debug updateWmStateInner MAXIMIZED call exitMaxmizeWindow action:" + action + " taskId:" + getTaskId());
+                FLog.d(TAG, "fullscreen_debug updateWmStateInner MAXIMIZED call exitMaxmizeWindow action:" + action + " taskId:" + getTaskId());
                 mFrameworkOperations.exitMaxmizeWindow(this);
             }
         } else {
-            Log.d(TAG, "fullscreen_debug updateWmStateInner mFrameworkOperations is null");
+            FLog.d(TAG, "fullscreen_debug updateWmStateInner mFrameworkOperations is null");
         }
 
 //        if(mFrameworkOperations != null && WINDOW_ACTION_MAXIMIZED_REMOVE_ACTION.equals(action)) {
@@ -2325,6 +2463,13 @@ public class MainActivity extends Activity {
                 if(mAttribute != null){
                     mXserviceWrapper.registerActivityCallback(mAttribute.getXID(), iActivityCallback);
                 }
+                // onCreate 里 initView() 先于 bindService() 完成，LorieView 的首个
+                // surfaceChanged 可能早于服务连接；wrapper 此时会把 windowChanged
+                // 静默丢掉，冷启动窗口若不再发生尺寸变化就永远没有子层（白屏）。
+                // 连上后按当前 surface/几何补绑一次，已被服务收到的窗口重复绑也无害。
+                if (!isWarmPlaceholder()) {
+                    rebindSurfaceAndGeometry();
+                }
             }
         }
 
@@ -2348,7 +2493,7 @@ public class MainActivity extends Activity {
         this.mWindowingMode = windowingMode;
         this.mSystemBarVisible = isSystemBarVisible;
 //        this.isFullscreen = !isSystemBarVisible;
-        Log.d(TAG, "onStatusChanged() called with: windowingMode = " +
+        FLog.d(TAG, "onStatusChanged() called with: windowingMode = " +
                 "[" + windowingMode + "], isSystemBarVisible = [" + isSystemBarVisible + "]");
         if(TextUtils.equals(mWmStateAction, WINDOW_ACTION_MAXIMIZED_ACTION)){
             if(mWindowingMode == 1 && mSystemBarVisible){
