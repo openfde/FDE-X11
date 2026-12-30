@@ -47,6 +47,7 @@
 #include <sys/mman.h>
 #include <fb.h>
 #include <android/hardware_buffer.h>
+#include <drm_fourcc.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -114,6 +115,7 @@ static DevPrivateKeyRec lorieGCPrivateKey;
 static DevPrivateKeyRec lorieScrPrivateKey;
 static DevPrivateKeyRec lorieAHBPixPrivateKey;
 static DevPrivateKeyRec lorieMmappedPixPrivateKey;
+static DevPrivateKeyRec lorieExportPixPrivateKey;
 
 DevPrivateKeyRec FDETexturePrivateKey;
 DevPrivateKeyRec FDEWindowTexturePrivateKey;
@@ -127,11 +129,39 @@ typedef struct {
 typedef struct {
     CreateGCProcPtr CreateGC;
     DestroyPixmapProcPtr DestroyPixmap;
+    DestroyWindowProcPtr DestroyWindow;
 } LorieScrPrivRec, *LorieScrPrivPtr;
 
 typedef struct {
     AHardwareBuffer* buffer;
 } LorieAHBPixPrivRec, *LorieAHBPixPrivPtr;
+
+/* DRI3 BuffersFromPixmap export metadata for a server pixmap.
+ * The pixmap either owns an AHardwareBuffer-backed CPU mapping (software
+ * pixmaps converted on first export) or references a dmabuf imported through
+ * DRI3 PixmapFromBuffers (fd is a private dup of the client fd). */
+typedef struct {
+    AHardwareBuffer *buffer;
+    int dmabuf_fd;
+    uint32_t stride;   /* bytes per row */
+    uint32_t offset;
+    uint64_t modifier;
+    uint32_t width;
+    uint32_t height;
+    uint8_t depth;
+    uint8_t bpp;
+    int num_fds;
+} LorieExportPixPrivRec, *LorieExportPixPrivPtr;
+
+/* Not exposed by the public NDK header used to build Xlorie, but exported by
+ * libandroid since API 30 (FDE-X11 minSdk is 30). */
+typedef struct {
+    int version;
+    int numFds;
+    int numInts;
+    int data[0];
+} LorieNativeHandleRec, *LorieNativeHandlePtr;
+extern const LorieNativeHandleRec *AHardwareBuffer_getNativeHandle(const AHardwareBuffer *buffer);
 
 
 
@@ -289,43 +319,82 @@ static RegionPtr fde_gc_copy_area(DrawablePtr pSrc, DrawablePtr pDst, GCPtr pGC,
     return r;
 }
 
+static WindAttribute *lorie_find_attr_for_window(WindowPtr pWin) {
+    while (pWin) {
+        WindAttribute *attr = _surface_find_window(sfWraper, pWin->drawable.id);
+        if (attr)
+            return attr;
+        pWin = pWin->parent;
+    }
+    return NULL;
+}
+
+static void lorie_replace_window_dri(WindowPtr pWin, TexturePrivRecPtr src,
+                                     int width, int height, int depth) {
+    if (!pWin || !src || src->fd < 0)
+        return;
+    TexturePrivRecPtr priv = dixLookupPrivate(&pWin->devPrivates, &FDEWindowTexturePrivateKey);
+    if (!priv) {
+        priv = calloc(1, sizeof(TexturePrivRec));
+        if (!priv)
+            return;
+        priv->fd = -1;
+        dixSetPrivate(&pWin->devPrivates, &FDEWindowTexturePrivateKey, priv);
+    }
+    int newfd = dup(src->fd);
+    if (newfd < 0)
+        return;
+    if (priv->fd >= 0)
+        close(priv->fd);
+    priv->fd = newfd;
+    priv->texture = 0;
+    priv->width = width;
+    priv->height = height;
+    priv->depth = depth;
+    priv->stride = src->stride;
+    priv->modifier = src->modifier;
+}
+
+static void lorie_attach_dri(WindowPtr pDstWin, TexturePrivRecPtr ptr,
+                             int x, int y, int width, int height, int depth) {
+    if (!ptr || ptr->fd < 0)
+        return;
+    WindAttribute *attr = lorie_find_attr_for_window(pDstWin);
+    /* 宿主窗口隐藏/最小化（discard=1）时直接丢弃新帧：
+     * 既不做每帧 dup/close 的 fd churn，也不把 dri_dirty 置起来驱动 FDE 重绘。
+     * 恢复可见时 onStart 会重绑 Surface 并清掉 discard，客户端重绘后重新 attach。 */
+    if (attr && attr->discard)
+        return;
+    lorie_replace_window_dri(pDstWin, ptr, width, height, depth);
+    if (!attr)
+        return;
+    int newfd = dup(ptr->fd);
+    if (newfd < 0)
+        return;
+    if (attr->dri_fd >= 0)
+        close(attr->dri_fd);
+    attr->dri_fd = newfd;
+    attr->dri_pWin = pDstWin;
+    attr->dri_x = x;
+    attr->dri_y = y;
+    attr->dri_width = width;
+    attr->dri_height = height;
+    attr->dri_stride = ptr->stride;
+    attr->dri_modifier = ptr->modifier;
+    attr->dri_dirty = 1;
+}
+
 static RegionPtr lorieCopyArea(DrawablePtr pSrc, DrawablePtr pDst, GCPtr pGC, int srcx, int srcy, int w, int h, int dstx, int dsty) {
 //    logd( "DRI3: copyarea pSrc id:%x type:%d pDst id:%x type:%d srcx:%d, srcy:%d w:%d h:%d dstx:%d dsty:%d",
 //        pSrc->id, pSrc->type,  pDst->id, pDst->type, srcx, srcy, w, h, dstx, dsty);
     if(pSrc->type == DRAWABLE_PIXMAP && pDst->type == DRAWABLE_WINDOW ){
         PixmapPtr pPixmap = (PixmapPtr)pSrc;
         TexturePrivRecPtr ptr = dixLookupPrivate(&pPixmap->devPrivates, &FDETexturePrivateKey);
-        if(ptr){
+        if(ptr && ptr->fd >= 0){
             WindowPtr pWin = (WindowPtr)pDst;
-//            PixmapPtr pixmap = (PixmapPtr) (pGC->pScreen->GetWindowPixmap)(pWin);
-//            pGC->pScreen->SetWindowPixmap(pWin, pPixmap);
-            TexturePrivRecPtr pTexturePriv = calloc(1, sizeof(TexturePrivRec));
-            pTexturePriv->texture = ptr->texture;
-            dixSetPrivate(&pWin->devPrivates, &FDEWindowTexturePrivateKey, pTexturePriv);
-//            logd( "copyarea pixmap:%x tid:%d window:%x", pPixmap->drawable.id, ptr->texture, pWin->drawable.id);
-            int size;
-//            WindAttribute * attrs = _surface_all_window(sfWraper, &size);
-            //TODO revert from steam
-            //            if(size == 1){
-//                pWin = attrs[0].pWin;
-//            } else {
-                while(1){
-                    if(pWin->parent){
-                        pWin = pWin->parent;
-                    } else {
-                        break;
-                    }
-                    if(_surface_count_window(sfWraper, pWin->drawable.id)){
-                        break;
-                    }
-                }
-//            }
-//            logd( "copyarea copy texture_id:%d to window:%x ", ptr->texture, pWin->drawable.id);
-            WindAttribute *attr = _surface_find_window(sfWraper, pWin->drawable.id);
-            if(attr){
-                attr->dri_pWin = pDst;
-                attr->dri_texture_id = ptr->texture;
-            }
+            lorie_attach_dri(pWin, ptr, 0, 0,
+                             pPixmap->drawable.width, pPixmap->drawable.height,
+                             pPixmap->drawable.depth);
             return NULL;
         }
         return fde_gc_copy_area(pSrc, pDst, pGC, srcx, srcy, w, h, dstx, dsty);
@@ -334,13 +403,24 @@ static RegionPtr lorieCopyArea(DrawablePtr pSrc, DrawablePtr pDst, GCPtr pGC, in
         WindowPtr pDstWin = (WindowPtr)pDst;
         WindAttribute *attr = _surface_find_window(sfWraper, pDstWin->drawable.id);
         TexturePrivRecPtr ptr = dixLookupPrivate(&pSrcWin->devPrivates, &FDEWindowTexturePrivateKey);
-        if(attr && ptr){
-//            logd( "copyarea copy window:%x to window:%x dstx:%d dsty:%d texture_id:%d",pSrcWin->drawable.id, pDstWin->drawable.id,  dstx, dsty, ptr->texture);
-            attr->dri_pWin = pSrcWin;
-            attr->dri_x = dstx;
-            attr->dri_y = dsty;
-            attr->dri_texture_id = ptr->texture;
+        if(attr && attr->discard)
             return NULL;
+        if(attr && ptr && ptr->fd >= 0){
+            int newfd = dup(ptr->fd);
+            if (newfd >= 0) {
+                if (attr->dri_fd >= 0)
+                    close(attr->dri_fd);
+                attr->dri_fd = newfd;
+                attr->dri_pWin = pSrcWin;
+                attr->dri_x = dstx;
+                attr->dri_y = dsty;
+                attr->dri_width = ptr->width;
+                attr->dri_height = ptr->height;
+                attr->dri_stride = ptr->stride;
+                attr->dri_modifier = ptr->modifier;
+                attr->dri_dirty = 1;
+                return NULL;
+            }
         }
         return fde_gc_copy_area(pSrc, pDst, pGC, srcx, srcy, w, h, dstx, dsty);
     } else {
@@ -552,6 +632,8 @@ lorieDestroyPixmap(PixmapPtr pPixmap) {
     Bool ret;
     void *ptr = NULL;
     LorieAHBPixPrivPtr pPixPriv = NULL;
+    LorieExportPixPrivPtr pExportPriv = NULL;
+    TexturePrivRecPtr pTexturePriv = NULL;
     size_t size = 0;
     ScreenPtr pScreen = pPixmap->drawable.pScreen;
     lorieScrPriv(pScreen);
@@ -559,6 +641,8 @@ lorieDestroyPixmap(PixmapPtr pPixmap) {
     if (pPixmap->refcnt == 1 && pPixmap->drawable.width && pPixmap->drawable.height) {
         ptr = dixLookupPrivate(&pPixmap->devPrivates, &lorieMmappedPixPrivateKey);
         pPixPriv = dixLookupPrivate(&pPixmap->devPrivates, &lorieAHBPixPrivateKey);
+        pExportPriv = dixLookupPrivate(&pPixmap->devPrivates, &lorieExportPixPrivateKey);
+        pTexturePriv = dixLookupPrivate(&pPixmap->devPrivates, &FDETexturePrivateKey);
         size = pPixmap->devKind * pPixmap->drawable.height;
     }
 
@@ -575,7 +659,202 @@ lorieDestroyPixmap(PixmapPtr pPixmap) {
         free(pPixPriv);
     }
 
+    if (pExportPriv) {
+        if (pExportPriv->buffer) {
+            AHardwareBuffer_unlock(pExportPriv->buffer, NULL);
+            AHardwareBuffer_release(pExportPriv->buffer);
+        }
+        if (pExportPriv->dmabuf_fd >= 0)
+            close(pExportPriv->dmabuf_fd);
+        free(pExportPriv);
+    }
+    if (pTexturePriv) {
+        if (pTexturePriv->fd >= 0)
+            close(pTexturePriv->fd);
+        free(pTexturePriv);
+    }
+
     return ret;
+}
+
+/* FDEWindowTexturePrivateKey is registered with size 0: dixLookupPrivate()
+ * returns the caller-owned pointer set by lorie_replace_window_dri(), and the
+ * generic window destructor only frees the private slot itself.  Release the
+ * per-window DRI3 dmabuf fd and metadata here, before the WindowRec goes away. */
+static Bool
+lorieDestroyWindow(WindowPtr pWin) {
+    ScreenPtr pScreen = pWin->drawable.pScreen;
+    lorieScrPriv(pScreen);
+    Bool ret;
+
+    /* The redraw timer (lorieTimerCallback -> renderer_redraw -> update_base)
+     * dereferences attr->pWin / attr->dri_pWin from this same server thread.
+     * The Java side deletes the WindAttribute only after it processes
+     * DestroyNotify, so between here and that delete those raw pointers are
+     * dangling. Null them and release the attr's owned dup'd fd now (mirrors
+     * the unbind cleanup in set_window_each); a pending tick then takes the
+     * "!attr->pWin" early-out instead of touching freed memory. update_base()
+     * additionally re-resolves pWin by XID in case a queued set_window_each
+     * re-publishes a stale pointer afterwards. */
+    if (sfWraper) {
+        WindAttribute *attr = _surface_find_window(sfWraper, pWin->drawable.id);
+        if (attr) {
+            attr->pWin = NULL;
+            attr->dri_pWin = NULL;
+            if (attr->dri_fd >= 0) {
+                close(attr->dri_fd);
+                attr->dri_fd = -1;
+            }
+            attr->discard = 1;
+            attr->dirty = 1;
+            attr->dri_dirty = 0;
+        }
+    }
+
+    TexturePrivRecPtr priv = dixLookupPrivate(&pWin->devPrivates, &FDEWindowTexturePrivateKey);
+    if (priv) {
+        if (priv->fd >= 0)
+            close(priv->fd);
+        free(priv);
+        dixSetPrivate(&pWin->devPrivates, &FDEWindowTexturePrivateKey, NULL);
+    }
+
+    unwrap(pScrPriv, pScreen, DestroyWindow)
+    ret = (*pScreen->DestroyWindow) (pWin);
+    wrap(pScrPriv, pScreen, DestroyWindow, lorieDestroyWindow)
+    return ret;
+}
+
+static int lorie_get_ahb_dmabuf_fd(AHardwareBuffer *buffer)
+{
+    if (!buffer)
+        return -1;
+    const LorieNativeHandleRec *nh = AHardwareBuffer_getNativeHandle(buffer);
+    if (!nh || nh->numFds <= 0)
+        return -1;
+
+    int fallback = -1;
+    for (int i = 0; i < nh->numFds; i++) {
+        int fd = nh->data[i];
+        if (fd < 0)
+            continue;
+        char path[64];
+        char link[128] = {0};
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(path, link, sizeof(link) - 1);
+        if (n > 0 && strstr(link, "dmabuf") != NULL) {
+            int duped = dup(fd);
+            if (duped >= 0)
+                return duped;
+        }
+        if (fallback < 0)
+            fallback = fd;
+    }
+    return fallback >= 0 ? dup(fallback) : -1;
+}
+
+static LorieExportPixPrivPtr lorie_ensure_export_pixmap(ScreenPtr screen, PixmapPtr pixmap)
+{
+    LorieExportPixPrivPtr priv = dixLookupPrivate(&pixmap->devPrivates, &lorieExportPixPrivateKey);
+    if (priv)
+        return priv;
+
+    int width = (int)pixmap->drawable.width;
+    int height = (int)pixmap->drawable.height;
+    int depth = pixmap->drawable.depth;
+    int bpp = pixmap->drawable.bitsPerPixel;
+    if (width <= 0 || height <= 0 || bpp != 32 || (depth != 24 && depth != 32)) {
+        loge("DRI3: cannot export pixmap %dx%d depth=%d bpp=%d", width, height, depth, bpp);
+        return NULL;
+    }
+
+    AHardwareBuffer_Desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.width = (uint32_t)width;
+    desc.height = (uint32_t)height;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
+    desc.usage = FDE_AHB_USAGE;
+
+    AHardwareBuffer *buffer = NULL;
+    int rc = AHardwareBuffer_allocate(&desc, &buffer);
+    if (rc != 0 || !buffer) {
+        loge("DRI3: AHardwareBuffer_allocate failed: %d", rc);
+        return NULL;
+    }
+
+    AHardwareBuffer_Desc out;
+    memset(&out, 0, sizeof(out));
+    AHardwareBuffer_describe(buffer, &out);
+    uint32_t stride = out.stride * 4;
+    if (stride < (uint32_t)width * 4)
+        stride = (uint32_t)width * 4;
+
+    void *mapped = NULL;
+    rc = AHardwareBuffer_lock(buffer,
+                              AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                              AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                              -1, NULL, &mapped);
+    if (rc != 0 || !mapped) {
+        loge("DRI3: AHardwareBuffer_lock failed: %d", rc);
+        AHardwareBuffer_release(buffer);
+        return NULL;
+    }
+
+    void *old_ptr = pixmap->devPrivate.ptr;
+    uint32_t old_stride = (uint32_t)pixmap->devKind;
+    if (old_ptr && old_stride > 0) {
+        uint32_t row = (uint32_t)width * 4;
+        if (row > old_stride)
+            row = old_stride;
+        if (row > stride)
+            row = stride;
+        for (int y = 0; y < height; y++)
+            memcpy((char *)mapped + (size_t)y * stride,
+                   (const char *)old_ptr + (size_t)y * old_stride, row);
+    }
+
+    int dmabuf_fd = lorie_get_ahb_dmabuf_fd(buffer);
+    if (dmabuf_fd < 0) {
+        loge("DRI3: AHardwareBuffer has no dmabuf fd");
+        AHardwareBuffer_unlock(buffer, NULL);
+        AHardwareBuffer_release(buffer);
+        return NULL;
+    }
+
+    priv = calloc(1, sizeof(*priv));
+    if (!priv) {
+        close(dmabuf_fd);
+        AHardwareBuffer_unlock(buffer, NULL);
+        AHardwareBuffer_release(buffer);
+        return NULL;
+    }
+    priv->buffer = buffer;
+    priv->dmabuf_fd = dmabuf_fd;
+    priv->stride = stride;
+    priv->offset = 0;
+    priv->modifier = 0ULL; /* DRM_FORMAT_MOD_LINEAR */
+    priv->width = (uint32_t)width;
+    priv->height = (uint32_t)height;
+    priv->depth = (uint8_t)depth;
+    priv->bpp = (uint8_t)bpp;
+    priv->num_fds = 1;
+
+    screen->ModifyPixmapHeader(pixmap, -1, -1, -1, -1, (int)stride, mapped);
+    dixSetPrivate(&pixmap->devPrivates, &lorieExportPixPrivateKey, priv);
+    logd("DRI3: exported pixmap %dx%d depth=%d stride=%u fd=%d",
+         width, height, depth, stride, dmabuf_fd);
+    return priv;
+}
+
+AHardwareBuffer *lorie_export_pixmap_get_ahb(PixmapPtr pixmap)
+{
+    if (!pixmap)
+        return NULL;
+    LorieExportPixPrivPtr priv = dixLookupPrivate(&pixmap->devPrivates, &lorieExportPixPrivateKey);
+    if (priv && priv->buffer)
+        return priv->buffer;
+    return NULL;
 }
 
 static int FdsFromPixmap(ScreenPtr screen,
@@ -584,17 +863,29 @@ static int FdsFromPixmap(ScreenPtr screen,
                          uint32_t *strides,
                          uint32_t *offsets,
                          uint64_t *modifier){
-    logd( "DRI3: FdsFromPixmap pixmap:%d fd:%d stride:%d offset:%d modifier:%d",
-        pixmap->drawable.id,
-        fds[0],
-        strides[0],
-        offsets[0],
-        modifier[0]);
-    return Success;
+    if (!screen || !pixmap || !fds || !strides || !offsets || !modifier)
+        return 0;
+
+    LorieExportPixPrivPtr priv = lorie_ensure_export_pixmap(screen, pixmap);
+    if (!priv || priv->dmabuf_fd < 0 || priv->num_fds != 1)
+        return 0;
+
+    int fd = dup(priv->dmabuf_fd);
+    if (fd < 0) {
+        loge("DRI3: FdsFromPixmap dup failed: %s", strerror(errno));
+        return 0;
+    }
+    fds[0] = fd;
+    strides[0] = priv->stride;
+    offsets[0] = priv->offset;
+    *modifier = priv->modifier;
+    logd("DRI3: FdsFromPixmap pixmap:%d fd:%d stride:%u offset:%u modifier:0x%llx",
+         pixmap->drawable.id, fd, strides[0], offsets[0], (unsigned long long)*modifier);
+    return 1;
 }
 
 static PixmapPtr loriePixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *fds, CARD16 width, CARD16 height,
-                                    const CARD32 *strides, const CARD32 *offsets, CARD8 depth, __unused CARD8 bpp, CARD64 modifier) {
+                                    const CARD32 *strides, const CARD32 *offsets, CARD8 depth, CARD8 bpp, CARD64 modifier) {
     logd( "DRI3: loriePixmapFromFds num_fds:%d modifier:%d fd:%d width:%d height:%d",
         num_fds, modifier, fds[0], width, height);
     if (num_fds > 1) {
@@ -602,34 +893,63 @@ static PixmapPtr loriePixmapFromFds(ScreenPtr screen, CARD8 num_fds, const int *
         return NULL;
     }
     TexturePrivRecPtr pTexturePriv = calloc(1, sizeof(TexturePrivRec));
-    GLuint texture = renderer_create_image(fds[0], width, height, strides, offsets, depth, bpp, modifier);
     if (!pTexturePriv) {
         logd( "DRI3: pTexturePriv: failed to allocate TexturePrivRecPtr");
         return NULL;
     }
+    pTexturePriv->fd = -1;
+    LorieExportPixPrivPtr pExportPriv = calloc(1, sizeof(*pExportPriv));
+    if (!pExportPriv) {
+        free(pTexturePriv);
+        return NULL;
+    }
+    pExportPriv->buffer = NULL;
+    pExportPriv->dmabuf_fd = dup(fds[0]);
+    if (pExportPriv->dmabuf_fd < 0) {
+        free(pTexturePriv);
+        free(pExportPriv);
+        return NULL;
+    }
+    pExportPriv->stride = strides[0];
+    pExportPriv->offset = offsets[0];
+    pExportPriv->modifier = modifier;
+    pExportPriv->width = width;
+    pExportPriv->height = height;
+    pExportPriv->depth = depth;
+    pExportPriv->bpp = bpp;
+    pExportPriv->num_fds = num_fds;
+
+    int dmabuf_fd = dup(fds[0]);
+    if (dmabuf_fd < 0) {
+        loge("DRI3: dup dmabuf failed: %s", strerror(errno));
+        close(pExportPriv->dmabuf_fd);
+        free(pTexturePriv);
+        free(pExportPriv);
+        return NULL;
+    }
+    pTexturePriv->fd = dmabuf_fd;
+    pTexturePriv->width = width;
+    pTexturePriv->height = height;
+    pTexturePriv->depth = depth;
+    pTexturePriv->stride = strides[0];
+    pTexturePriv->modifier = modifier;
+    pTexturePriv->texture = 0;
 
     PixmapPtr pixmap = fbCreatePixmap(screen, width, height, depth, 0);
     if (!pixmap) {
         logd( "DRI3: failed to create pixmap");
-        goto fail;
+        close(pExportPriv->dmabuf_fd);
+        close(dmabuf_fd);
+        free(pTexturePriv);
+        free(pExportPriv);
+        return NULL;
     }
     dixSetPrivate(&pixmap->devPrivates, &FDETexturePrivateKey, pTexturePriv);
-    pTexturePriv->texture = texture;
-    TexturePrivRecPtr ptr = dixLookupPrivate(&pixmap->devPrivates, &FDETexturePrivateKey);
-    if (!pTexturePriv->texture) {
-        logd( "DRI3: pTexturePriv: get a texture");
-        goto fail;
-    }
+    dixSetPrivate(&pixmap->devPrivates, &lorieExportPixPrivateKey, pExportPriv);
 
     pixmap->devPrivate.ptr = NULL;
-    screen->ModifyPixmapHeader(pixmap, width, height, depth, 0, strides[0] * 4, NULL);
+    screen->ModifyPixmapHeader(pixmap, width, height, depth, 0, strides[0], NULL);
     return pixmap;
-
-    fail:
-    if (pixmap)
-        fbDestroyPixmap(pixmap);
-
-    return NULL;
 }
 
 static int lorieGetFormats(__unused ScreenPtr screen, CARD32 *num_formats, CARD32 **formats) {
@@ -644,6 +964,23 @@ static int lorieGetModifiers(__unused ScreenPtr screen, __unused uint32_t format
 //    *num_modifiers = 0;
 //    *modifiers = NULL;
     return renderer_get_modifier(screen, format, num_modifiers, modifiers);
+}
+
+/* DRI3 1.2 window modifiers.  If this list is empty, Mesa's DRI3 GLX
+ * allocator falls back to the driver's default (tiled) layout even though the
+ * screen modifier list only advertises linear.  Advertise linear here too. */
+static Bool lorieGetDrawableModifiers(__unused DrawablePtr drawable, uint32_t format,
+                                      uint32_t *num_modifiers, uint64_t **modifiers) {
+    if (format != DRM_FORMAT_XRGB8888)
+        return FALSE;
+    uint64_t *mods = malloc(2 * sizeof(uint64_t));
+    if (!mods)
+        return FALSE;
+    mods[0] = FDE_DRM_FORMAT_MOD_VIVANTE_SUPER_TILED;
+    mods[1] = 0ULL; /* DRM_FORMAT_MOD_LINEAR */
+    *num_modifiers = 2;
+    *modifiers = mods;
+    return TRUE;
 }
 
 //#define DRI3_DEVICE_PATH_KYLIN "/dev/dri/card0"
@@ -691,7 +1028,7 @@ static dri3_screen_info_rec dri3Info = {
         .pixmap_from_fds = loriePixmapFromFds,
         .get_formats = lorieGetFormats,
         .get_modifiers = lorieGetModifiers,
-        .get_drawable_modifiers = FalseNoop,
+        .get_drawable_modifiers = lorieGetDrawableModifiers,
         .open_client = openClient,
         .open = openDri,
 };
@@ -870,6 +1207,7 @@ Bool lorieInitDri3(ScreenPtr pScreen) {
         || !dixRegisterPrivateKey(&FDEWindowTexturePrivateKey, PRIVATE_WINDOW, 0)
         || !dixRegisterPrivateKey(&FDETexturePrivateKey, PRIVATE_PIXMAP, 0)
         || !dixRegisterPrivateKey(&lorieMmappedPixPrivateKey, PRIVATE_PIXMAP, 0)
+        || !dixRegisterPrivateKey(&lorieExportPixPrivateKey, PRIVATE_PIXMAP, 0)
         || !dri3_screen_init(pScreen, &dri3Info))
         return FALSE;
 
@@ -879,6 +1217,7 @@ Bool lorieInitDri3(ScreenPtr pScreen) {
 
     wrap(pScrPriv, pScreen, CreateGC, lorieCreateGC)
     wrap(pScrPriv, pScreen, DestroyPixmap, lorieDestroyPixmap)
+    wrap(pScrPriv, pScreen, DestroyWindow, lorieDestroyWindow)
 
     dixSetPrivate(&pScreen->devPrivates, &lorieScrPrivateKey, pScrPriv);
     syncInit(pScreen);

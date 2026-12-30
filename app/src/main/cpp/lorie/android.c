@@ -150,7 +150,7 @@ void android_update_texture(Window window) {
 
     renderer_update_texture(pixmap->screen_x, pixmap->screen_y, pixmap->drawable.width,
                             pixmap->drawable.height, pixmap->devPrivate.ptr, 0, window,
-                            texture_id);
+                            texture_id, (uint32_t)pixmap->devKind);
 }
 
 void android_update_widget_texture(Widget *widget) {
@@ -173,7 +173,7 @@ void android_update_widget_texture(Widget *widget) {
 //    loge( "android_update_widget_texture window:%x pixmap:%x", widget->window, pixmap->drawable.id);
     renderer_update_widget_texture(pixmap->screen_x, pixmap->screen_y, pixmap->drawable.width,
                                    pixmap->drawable.height, pixmap->devPrivate.ptr, 1, widget,
-                                   texture_id);
+                                   texture_id, (uint32_t)pixmap->devKind);
 //    _surface_log_traversal_window(sfWraper);
 }
 
@@ -381,7 +381,7 @@ void android_unmap_window(Window window) {
 //        int y = pWin->drawable.y;
 //        int w = pixmap->drawable.width;
 //        int h = pixmap->drawable.height;
-//        GLuint tid = renderer_gen_bind_texture(x, y, w, h, pixmap->devPrivate.ptr, 0);
+//        GLuint tid = renderer_gen_bind_texture(x, y, w, h, pixmap->devPrivate.ptr, 0, (uint32_t)pixmap->devKind);
 //        WindAttribute windAttribute = {
 //                .offset_x = x,
 //                .offset_y = y,
@@ -810,18 +810,23 @@ void android_redirect_window(WindowPtr pWin) {
     }
 
     //lunch activity
-    PropertyPtr pProp;
+    PropertyPtr pProp = NULL;
     int rc = property_lookup(&pProp, pWin, XA_WM_NAME);
-    char *wm_name = property_copy_data(pProp->data, pProp->size);
-    if(rc &&  wm_name && STRING_EQUAL(wm_name, "android_frame")){
+    char *wm_name = (rc && pProp && pProp->data) ? property_copy_data(pProp->data, pProp->size) : NULL;
+    int is_frame = (rc && wm_name && STRING_EQUAL(wm_name, "android_frame"));
+    if (wm_name)
+        free(wm_name);
+    if(is_frame){
         logd( "ready to redirect_activity %lx", pWin->drawable.id)
         loge( "key_process redirect_window frame %lx should lunch activity", pWin->drawable.id)
         logd( "     get property from its first child", pWin->drawable.id)
-        WindowPtr p;
-        if (!pWin->firstChild->overrideRedirect) {
-            p = pWin->firstChild;
-        } else {
-            p = pWin->firstChild->nextSib;
+        WindowPtr p = NULL;
+        if (pWin->firstChild) {
+            if (!pWin->firstChild->overrideRedirect) {
+                p = pWin->firstChild;
+            } else {
+                p = pWin->firstChild->nextSib;
+            }
         }
         // 一个属性都没有的顶层窗口：ICCCM 要求属性在 map 之前设好，map 之后还一个都没有的，
         // 基本都是工具包建了就马上销毁的临时窗（kylin-os-manager 启动时会建两个 716x36
@@ -946,7 +951,8 @@ WindAttribute *android_create_attr(WindowPtr pWin, WindowPtr pPropWin) {
     int w = pixmap->drawable.width;
     int h = pixmap->drawable.height;
     logd( " %lx x:%d y:%d w:%d h:%d", pWin->drawable.id, x, y, w, h)
-    GLuint tid = renderer_gen_bind_texture(x, y, w, h, pixmap->devPrivate.ptr, 0);
+    GLuint tid = renderer_gen_bind_texture(x, y, w, h, pixmap->devPrivate.ptr, 0,
+                                           (uint32_t)pixmap->devKind);
     // 使用 calloc 替代 malloc + memset
     WindAttribute *windAttribute = (WindAttribute *)calloc(1, sizeof(WindAttribute));
     if (!windAttribute) {
@@ -964,6 +970,7 @@ WindAttribute *android_create_attr(WindowPtr pWin, WindowPtr pPropWin) {
     windAttribute->discard = 0;
     windAttribute->dirty = 1;
     windAttribute->window_damage = NULL;
+    windAttribute->dri_fd = -1;
     windAttribute->status = 0;
     windAttribute->level = 0;
     property_win_copy(&windAttribute->prop, &windProperty);
@@ -1283,7 +1290,8 @@ void android_redirect_widget(WindowPtr pWin, WindProperty prop, Window window) {
 
     GLuint id = renderer_gen_bind_texture(pWin->drawable.x, pWin->drawable.y,
                                           pixmap->drawable.width,
-                                          pixmap->drawable.height, pixmap->devPrivate.ptr, 0);
+                                          pixmap->drawable.height, pixmap->devPrivate.ptr, 0,
+                                          (uint32_t)pixmap->devKind);
     bool inBound = util_check_window_bounds(pWin, attr) &&
                    prop.window_type != _NET_WM_WINDOW_TYPE_DND;
 
@@ -1297,7 +1305,8 @@ void android_redirect_widget(WindowPtr pWin, WindProperty prop, Window window) {
             .pWin = pWin,
             .task_to = window,
             .inbounds = inBound,
-            .has_alpha = (pWin->drawable.depth == 32)
+            .has_alpha = (pWin->drawable.depth == 32),
+            .dirty = 1
     };
 
     // 动态扩容 widgets 数组，容量按 10 递增，避免固定 10 个元素导致的堆越界写
@@ -1306,10 +1315,6 @@ void android_redirect_widget(WindowPtr pWin, WindProperty prop, Window window) {
         Widget *new_widgets = (Widget *) realloc(attr->widgets, sizeof(Widget) * new_capacity);
         if (!new_widgets) {
             loge("widget realloc failed");
-            // 清理已分配的纹理资源
-            if (id) {
-                glDeleteTextures(1, &id);
-            }
             return;
         }
         attr->widgets = new_widgets;
@@ -1461,6 +1466,7 @@ void android_configure_window(WindowPtr pWin, short x, short y, short w, short h
                     widget->height = (float) h;
                     widget->tex_w = 0;
                     widget->tex_h = 0;
+                    widget->dirty = 1;
                 }
             } else {
                 loge("configure_window: no attr/widget for %lx", pWin->drawable.id);
@@ -1715,20 +1721,9 @@ Java_com_fde_x11_Xserver_windowChanged(JNIEnv *env, unused jobject cls, jobject 
     res->height = (int) height;
     res->pWin = (WindowPtr) windowPtr;
     res->window = window;
-    if(res->width == -1 && res->height == -1){
-        WindAttribute *attr =  _surface_find_window(sfWraper, res->window);
-        if(attr){
-            attr->discard = 1;
-//            glDeleteTextures(1, &attr->texture_id);
-//            renderer_release_window(GetJavaEnv(), attr->window);
-//            _surface_delete_window(sfWraper, attr->window);
-        }
-        if (sfc) {
-            (*env)->DeleteGlobalRef(env, sfc);
-        }
-        free(res);
-        return;
-    }
+    /* Always process on the X server main thread.  Touching attr->discard
+     * directly from a Binder thread raced with renderer_redraw(); renderer_set_window_each()
+     * treats width/height <= 0 as an unbind request. */
     QueueWorkProc(lorieChangeWindow, NULL, res);
 }
 

@@ -13,6 +13,7 @@ import android.content.Context;
 import android.graphics.PointF;
 import android.os.Handler;
 import android.util.Log;
+import com.fde.x11.utils.FLog;
 import android.view.GestureDetector;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -245,6 +246,37 @@ public class TouchInputHandler {
         return mDragging || mCheckForDragging;
     }
 
+    // X11 wheel units are 120 per detent; ~48 display pixels of scroll per detent
+    // keeps the content movement close to the touchpad gesture distance.
+    static final float WHEEL_UNITS_PER_SCROLL_PX = 2.5f;
+
+    static float gestureDistanceToWheelDelta(float distance) {
+        return distance * WHEEL_UNITS_PER_SCROLL_PX;
+    }
+
+    // Batched motion events keep the real per-sample deltas in the history samples
+    // and may append a resampled current sample whose gesture-scroll axes are zero.
+    // Sum every sample in order so no scroll distance is lost.
+    private void sendTouchpadScroll(MotionEvent event) {
+        float totalX = 0f;
+        float totalY = 0f;
+        final int historySize = event.getHistorySize();
+        for (int h = 0; h < historySize; h++) {
+            totalX += event.getHistoricalAxisValue(
+                    MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, 0, h);
+            totalY += event.getHistoricalAxisValue(
+                    MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, 0, h);
+        }
+        totalX += event.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, 0);
+        totalY += event.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, 0);
+
+        float scrollX = gestureDistanceToWheelDelta(totalX);
+        float scrollY = gestureDistanceToWheelDelta(totalY);
+        if (scrollX != 0f || scrollY != 0f) {
+            mInjector.sendMouseWheelEvent(scrollX, scrollY);
+        }
+    }
+
     private boolean handleNormalEvent(View view0, View view, MotionEvent event) {
         if(event.getAction() == MotionEvent.ACTION_DOWN || event.getAction() == MotionEvent.ACTION_MOVE){
             isTouching = true;
@@ -278,6 +310,15 @@ public class TouchInputHandler {
 
         if (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_STYLUS)
             return mStylusListener.onTouch(event);
+
+        if (event.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE) {
+            if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                sendTouchpadScroll(event);
+            }
+            // The uncaptured touchpad stack represents scrolling as a fake finger gesture.
+            // Consume its DOWN/MOVE/UP sequence instead of treating it as a mouse drag.
+            return true;
+        }
 
         if (!isDexEvent(event) && (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_MOUSE
                 || (event.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE)
@@ -580,7 +621,7 @@ public class TouchInputHandler {
     }
 
     public boolean sendKeyEvent(View view, KeyEvent event) {
-        Log.d(TAG, "sendKeyEvent: view:" + view + ", event:" + event + "");
+        FLog.d(TAG, "sendKeyEvent: view:" + view + ", event:" + event + "");
         if(event.getKeyCode() == KeyEvent.KEYCODE_SYSRQ){
             return false;
         }

@@ -9,6 +9,7 @@
 #include <window.h>
 #include <GLES2/gl2.h>
 #include <EGL/egl.h>
+#include <android/hardware_buffer.h>
 #include "property.h"
 
 #define LEVEL_MAX 32536;
@@ -46,6 +47,7 @@ typedef struct {
     int status;
     int override_window_type;
     int tex_w, tex_h;
+    int dirty;
 } Widget;
 
 typedef struct {
@@ -59,6 +61,12 @@ typedef struct {
     Window window, child, frame;
     WindowPtr pWin;
     WindowPtr dri_pWin;
+    /* DRI3 dmabuf currently presented for this window (owned dup fd). */
+    int dri_fd;
+    int dri_width, dri_height;
+    uint32_t dri_stride;
+    uint64_t dri_modifier;
+    int dri_dirty;
     EGLSurface sfc;
     Widget *widgets;
     void *widget;
@@ -197,6 +205,8 @@ void android_configure_window(WindowPtr pWindow, short x, short y, short w, shor
 void android_icon_update(int *pInt, int width, int height, long i);
 
 void android_update_texture(Window window);
+struct _Pixmap;
+AHardwareBuffer *lorie_export_pixmap_get_ahb(struct _Pixmap *pixmap);
 
 void android_update_widget_texture(Widget *widget);
 

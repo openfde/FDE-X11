@@ -166,7 +166,8 @@
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
             android:documentLaunchMode="always"
-            android:windowSoftInputMode="stateHidden">
+            android:windowSoftInputMode="stateHidden"
+            android:theme="@style/X11HostTheme">
             <layout
                 android:minHeight="${MainActivityMinHeight}"
                 android:minWidth="${MainActivityMinWidth}" />
@@ -178,7 +179,8 @@
             android:documentLaunchMode="always"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
-            android:windowSoftInputMode="stateHidden">
+            android:windowSoftInputMode="stateHidden"
+            android:theme="@style/X11HostTheme">
             <layout
                 android:minHeight="${MainDialogMinHeight}"
                 android:minWidth="${MainDialogMinWidth}" />

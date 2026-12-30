@@ -506,7 +506,7 @@ public class Xserver {
             intent.putExtra(KEY_ACTION, action);
             intent.putExtra(KEY_TITLE, title);
             intent.setPackage("com.android.systemui");
-            ctx.sendBroadcast(intent);
+            ctx.sendBroadcastAsUser(intent, UserHandle.ALL);
         }
     }
 
@@ -526,16 +526,16 @@ public class Xserver {
                 listeningSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT));
                 while(true) {
                     try (Socket client = listeningSocket.accept()) {
-                        Log.e("Xserver", "Somebody connected!");
+                        FLog.s("Xserver", "Somebody connected!");
                         byte[] b = new byte[MAGIC.length];
                         DataInputStream reader = new DataInputStream(client.getInputStream());
                         reader.readFully(b);
                         if (Arrays.equals(MAGIC, b)) {
-                            Log.e("Xserver", "New client connection!");
+                            FLog.s("Xserver", "New client connection!");
                             sendBroadcast();
                         }
                     } catch (Exception e) {
-                        e.printStackTrace(System.err);
+                        Log.e("Xserver", "listener error", e);
                     }
                 }
             } catch (Exception e) {
@@ -562,11 +562,10 @@ public class Xserver {
         Intent intent = new Intent(ACTION_START);
         intent.putExtra("", bundle);
         intent.setPackage(targetPackage);
-        ctx.sendBroadcast(intent);
+        ctx.sendBroadcastAsUser(intent, UserHandle.ALL);
     }
 
     public static void requestConnection() {
-        System.err.println("Requesting connection...");
         new Thread(() -> { // New thread is needed to avoid android.os.NetworkOnMainThreadException
             try (Socket socket = new Socket("127.0.0.1", Xserver.PORT)) {
                 socket.getOutputStream().write(Xserver.MAGIC);

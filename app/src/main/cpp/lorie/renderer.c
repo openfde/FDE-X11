@@ -1,1622 +1,1678 @@
 #pragma clang diagnostic ignored "-Wunknown-pragmas"
 #pragma ide diagnostic ignored "UnusedParameter"
-#pragma ide diagnostic ignored "DanglingPointer"
-#pragma ide diagnostic ignored "ConstantConditionsOC"
-#pragma ide diagnostic ignored "OCUnusedGlobalDeclarationInspection"
-#pragma ide diagnostic ignored "UnreachableCode"
-#pragma ide diagnostic ignored "OCUnusedMacroInspection"
-#pragma ide diagnostic ignored "misc-no-recursion"
 #define EGL_EGLEXT_PROTOTYPES
 #define GL_GLEXT_PROTOTYPES
-#define RENDERER_LOG_ENABLE 0
-#include <EGL/egl.h> // requires ndk r5 or newer
-#include <GLES/gl.h>
+/*
+ * FDE-X11 ASurfaceControl renderer.
+ *
+ * Every X window is hosted in its own Android SurfaceView.  Instead of keeping a
+ * per-window EGLSurface and sharing one EGLContext across all of them (which
+ * made one broken surface poison every other window), each window gets a child
+ * ASurfaceControl parented to its SurfaceView's layer.  The X server keeps
+ * drawing into normal software window pixmaps; this file copies those pixmaps
+ * into per-window AHardwareBuffers and hands them to SurfaceFlinger through
+ * ASurfaceTransaction.  DRI3/Present dmabufs are imported into an offscreen
+ * EGL texture (honouring the negotiated DRM format modifier) and blitted by
+ * the GPU into another normal AHardwareBuffer, which is then submitted on a
+ * child ASurfaceControl.  SurfaceFlinger never receives an imported/synthetic
+ * gralloc handle, which avoids RenderEngine texture-creation failures.
+ *
+ * SurfaceFlinger owns composition and buffer lifetime.  A dead Android surface
+ * can only affect its own Output object.
+ */
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <math.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <android/log.h>
+#include <android/hardware_buffer.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <drm_fourcc.h>
+#include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
-#include <GLES3/gl32.h>
-#include <android/native_window_jni.h>
-#include <fb.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
+#include <pixmapstr.h>
+#include <windowstr.h>
+#include <scrnintstr.h>
+#include <dix.h>
+#include <dixaccess.h>
 #include "android.h"
-#include <dlfcn.h>
 #include "renderer.h"
 #include "os.h"
 #include <globals.h>
 #include "c_interface.h"
-#include <stdlib.h>
-#include <string.h>
-#include <android/log.h>
-#include <drm_fourcc.h>
 #include "native_log.h"
 
 extern ScreenPtr pScreenPtr;
-extern Bool GL_CHECK_ERROR;
-extern Window focusWindow;
-extern JavaVM *jniVM;
-extern jclass JavaCmdEntryPointClass;
-bool cursor_drawn;
-//extern Bool LOG_ENABLE;
-//#define PRINT_LOG (RENDERER_LOG_ENABLE)
-//#define logd(...) if(PRINT_LOG){ __android_log_print(ANDROID_LOG_DEBUG, "native_renderer", __VA_ARGS__);}
-//#define loge(...) if(PRINT_LOG){ __android_log_print(ANDROID_LOG_ERROR, "native_renderer", __VA_ARGS__);}
-
-static GLuint create_program(const char *p_vertex_source, const char *p_fragment_source);
-
-static int eglCheckError(int line) {
-    char *desc;
-    int err = eglGetError();
-    switch (err) {
-#define E(code, text) case code: desc = (char*) text; break
-        case EGL_SUCCESS:
-            desc = NULL; // "No error"
-        E(EGL_NOT_INITIALIZED, "EGL not initialized or failed to initialize");
-        E(EGL_BAD_ACCESS, "Resource inaccessible");
-        E(EGL_BAD_ALLOC, "Cannot allocate resources");
-        E(EGL_BAD_ATTRIBUTE, "Unrecognized attribute or attribute value");
-        E(EGL_BAD_CONTEXT, "Invalid EGL context");
-        E(EGL_BAD_CONFIG, "Invalid EGL frame buffer configuration");
-        E(EGL_BAD_CURRENT_SURFACE, "Current surface is no longer valid");
-        E(EGL_BAD_DISPLAY, "Invalid EGL display");
-        E(EGL_BAD_SURFACE, "Invalid surface");
-        E(EGL_BAD_MATCH, "Inconsistent arguments");
-        E(EGL_BAD_PARAMETER, "Invalid argument");
-        E(EGL_BAD_NATIVE_PIXMAP, "Invalid native pixmap");
-        E(EGL_BAD_NATIVE_WINDOW, "Invalid native window");
-        E(EGL_CONTEXT_LOST, "Context lost");
-#undef E
-        default:
-            desc = (char *) "Unknown error";
-    }
-
-    if (desc)
-        logd("Xlorie: egl error on line %d: %s\n", line, desc);
-
-    return err;
-}
-
-static const char *eglErrorLabel(int code) {
-    switch (code) {
-        case EGL_SUCCESS:
-            return NULL; // "No error"
-#define E(code) case code: return #code; break
-        E(EGL_NOT_INITIALIZED);
-        E(EGL_BAD_ACCESS);
-        E(EGL_BAD_ALLOC);
-        E(EGL_BAD_ATTRIBUTE);
-        E(EGL_BAD_CONTEXT);
-        E(EGL_BAD_CONFIG);
-        E(EGL_BAD_CURRENT_SURFACE);
-        E(EGL_BAD_DISPLAY);
-        E(EGL_BAD_SURFACE);
-        E(EGL_BAD_MATCH);
-        E(EGL_BAD_PARAMETER);
-        E(EGL_BAD_NATIVE_PIXMAP);
-        E(EGL_BAD_NATIVE_WINDOW);
-        E(EGL_CONTEXT_LOST);
-#undef E
-        default:
-            return "EGL_UNKNOWN_ERROR";
-    }
-
-}
-
-static void checkGlError(int line) {
-//    if(!GL_CHECK_ERROR){
-//        logd("do not check error")
-//        return;
-//    }
-
-    GLenum error;
-    char *desc = NULL;
-    for (error = glGetError(); error; error = glGetError()) {
-        switch (error) {
-#define E(code) case code: desc = (char*)#code; break
-            E(GL_INVALID_ENUM);
-            E(GL_INVALID_VALUE);
-            E(GL_INVALID_OPERATION);
-            E(GL_STACK_OVERFLOW_KHR);
-            E(GL_STACK_UNDERFLOW_KHR);
-            E(GL_OUT_OF_MEMORY);
-            E(GL_INVALID_FRAMEBUFFER_OPERATION);
-            E(GL_CONTEXT_LOST_KHR);
-            default:
-                continue;
-#undef E
-        }
-        logd("Xlorie: GLES %d ERROR: %s.\n", line, desc);
-        return;
-    }
-}
-
-// glGetError() 在多数移动 GPU 驱动上需要刷命令队列才能回答，是同步点。
-// draw() 里有 8 处调用、每次纹理上传再有 8 处，等于每帧每窗口把 GPU 流水线
-// 切断十几到二十次。错误检查只保留在带日志的构建里。
-// 这个改动只影响日志，不改变任何渲染行为。
-#define checkGlError() do { if (APP_LOG) { checkGlError(__LINE__); } } while (0)
-
-
-static const char vertex_shader[] =
-        "attribute vec4 position;\n"
-        "attribute vec2 texCoords;"
-        "varying vec2 outTexCoords;\n"
-        "void main(void) {\n"
-        "   outTexCoords = texCoords;\n"
-        "   gl_Position = position;\n"
-        "}\n";
-
-#define FRAGMENT_SHADER(texture) \
-    "precision mediump float;\n" \
-    "varying vec2 outTexCoords;\n" \
-    "uniform sampler2D texture;\n" \
-    "void main(void) {\n" \
-    "   gl_FragColor = vec4(texture2D(texture, outTexCoords)" texture ", 1.0);\n" \
-    "}\n"
-
-// 带 alpha 的版本：给真正带 alpha 通道的窗口用（ARGB32 visual / Depth 32）。
-// 普通的 32bpp pixmap 里 alpha 字节是垃圾值，不能走这条，否则整窗透明。
-#define FRAGMENT_SHADER_ALPHA(texture) \
-    "precision mediump float;\n" \
-    "varying vec2 outTexCoords;\n" \
-    "uniform sampler2D texture;\n" \
-    "void main(void) {\n" \
-    "   vec4 c = texture2D(texture, outTexCoords);\n" \
-    "   gl_FragColor = vec4(c" texture ", c.a);\n" \
-    "}\n"
-
-maybe_unused int renderer_redraw_traversal_inner(JNIEnv* env, uint8_t flip, int index, Widget widget);
-
-// X 的 32bpp pixmap 中 alpha 字节通常为 0，若原样输出会让整个 Surface 变透明（黑屏），
-// 因此这里强制 alpha=1，只取 rgb
-static const char fragment_shader[] = FRAGMENT_SHADER(".rgb");
-static const char fragment_shader_bgra[] = FRAGMENT_SHADER(".bgr");
-static const char fragment_shader_alpha[] = FRAGMENT_SHADER_ALPHA(".rgb");
-static const char fragment_shader_alpha_bgra[] = FRAGMENT_SHADER_ALPHA(".bgr");
-static EGLDisplay global_egl_display = EGL_NO_DISPLAY;
-static EGLContext global_ctx = EGL_NO_CONTEXT;
-static EGLConfig global_config = 0;
-static EGLSurface sfc = EGL_NO_SURFACE;
-static EGLSurface sfc1 = EGL_NO_SURFACE;
-static EGLSurface sfc2 = EGL_NO_SURFACE;
-static EGLNativeWindowType win = 0;
-static jobject surface = NULL;
-static AHardwareBuffer *buffer = NULL;
-static EGLImageKHR image = NULL;
-static int renderedFrames = 0;
-static EGLSyncKHR g_last_fence = EGL_NO_SYNC_KHR;
-static jmethodID Surface_release = NULL;
-static jmethodID Surface_destroy = NULL;
 struct SurfaceManagerWrapper *sfWraper = NULL;
-//extern void android_update_texture(int index);
-//extern void android_update_texture(Window window);
-//extern void android_update_system_tray(WindAttribute *attr);
-//extern void android_update_widget_texture(Widget *widget);
-//extern void android_redirect_window(WindowPtr pWin);
-//extern bool IfRealizedWindow(WindowPtr widget);
-GLuint tempid = -1;
-WindowPtr tempptr = NULL;
-static struct {
-    GLuint id;
-    float width, height;
-} display_rect;
-static struct {
-    GLuint id;
-    float x, y, width, height, xhot, yhot;
-} cursor;
-GLuint g_texture_program = 0, gv_pos = 0, gv_coords = 0;
-GLuint g_texture_program_bgra = 0, gv_pos_bgra = 0, gv_coords_bgra = 0;
-// 带 alpha 的着色器（只给真正有 alpha 通道的窗口用）
-GLuint g_texture_program_alpha = 0, gv_pos_alpha = 0, gv_coords_alpha = 0;
-GLuint g_texture_program_alpha_bgra = 0, gv_pos_alpha_bgra = 0, gv_coords_alpha_bgra = 0;
 
-int renderer_init(JNIEnv *env, int *legacy_drawing, uint8_t *flip) {
-    EGLint major, minor;
-    EGLint numConfigs;
-    const EGLint configAttribs[] = {
-            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 0,
-            EGL_NONE
-    };
-    const EGLint configAttribs2[] = {
-            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8,
-            EGL_NONE
-    };
-    const EGLint ctxattribs[] = {
-            EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE
-    };
+/* ------------------------------------------------------------------------- */
+/* Minimal C declarations for the C++-only parts of <android/surface_control.h>.
+ * The header uses C++ references for ARect and default arguments, so it cannot
+ * be included from a C translation unit.  The exported symbols are extern "C";
+ * references are passed as pointers in the platform ABI. */
+typedef struct ASurfaceControl ASurfaceControl;
+typedef struct ASurfaceTransaction ASurfaceTransaction;
+typedef struct {
+    int32_t left, top, right, bottom;
+} LorieARect;
 
-    if (global_ctx)
+enum {
+    LORIE_ASURFACE_HIDE = 0,
+    LORIE_ASURFACE_SHOW = 1,
+};
+enum {
+    LORIE_ASURFACE_TRANSPARENCY_TRANSPARENT = 0,
+    LORIE_ASURFACE_TRANSPARENCY_TRANSLUCENT = 1,
+    LORIE_ASURFACE_TRANSPARENCY_OPAQUE = 2,
+};
+
+extern ASurfaceControl *ASurfaceControl_createFromWindow(ANativeWindow *parent, const char *debug_name);
+extern ASurfaceControl *ASurfaceControl_create(ASurfaceControl *parent, const char *debug_name);
+extern void ASurfaceControl_release(ASurfaceControl *surface_control);
+extern ASurfaceTransaction *ASurfaceTransaction_create(void);
+extern void ASurfaceTransaction_delete(ASurfaceTransaction *transaction);
+extern void ASurfaceTransaction_apply(ASurfaceTransaction *transaction);
+extern void ASurfaceTransaction_reparent(ASurfaceTransaction *transaction, ASurfaceControl *surface_control,
+                                         ASurfaceControl *new_parent);
+extern void ASurfaceTransaction_setVisibility(ASurfaceTransaction *transaction, ASurfaceControl *surface_control, int8_t visibility);
+extern void ASurfaceTransaction_setZOrder(ASurfaceTransaction *transaction, ASurfaceControl *surface_control, int32_t z_order);
+extern void ASurfaceTransaction_setBuffer(ASurfaceTransaction *transaction, ASurfaceControl *surface_control,
+                                          AHardwareBuffer *buffer, int acquire_fence_fd);
+extern void ASurfaceTransaction_setGeometry(ASurfaceTransaction *transaction, ASurfaceControl *surface_control,
+                                            const LorieARect *source, const LorieARect *destination,
+                                            int32_t transform);
+extern void ASurfaceTransaction_setBufferTransparency(ASurfaceTransaction *transaction,
+                                                      ASurfaceControl *surface_control, int8_t transparency);
+
+typedef void (*LorieBufferReleaseFunc)(void *context, int release_fence_fd);
+typedef void (*LorieSetBufferWithReleaseFunc)(ASurfaceTransaction *transaction,
+                                              ASurfaceControl *surface_control,
+                                              AHardwareBuffer *buffer, int acquire_fence_fd,
+                                              void *context, LorieBufferReleaseFunc on_release);
+static LorieSetBufferWithReleaseFunc g_set_buffer_with_release = NULL;
+static int g_android_symbols_loaded = 0;
+
+/* ------------------------------------------------------------------------- */
+/* Output: one Android layer tree per hosted X window / widget. */
+typedef struct Output Output;
+typedef struct {
+    Output *out;
+    int slot;
+    uint64_t generation;
+} BufferReleaseCtx;
+
+typedef struct {
+    AHardwareBuffer *buf;
+    int w, h;
+    uint32_t stride;
+    int in_use;
+    int release_fd;
+    /* Cached EGL objects for these AHB slots (DRI slots 2/3).  Recreating the
+     * EGLImage / texture / FBO every frame was the dominant cost of the DRI
+     * path (~17 DRM ioctls per frame on FTG340) and blocked the X server main
+     * thread.  X server main thread only. */
+    EGLImageKHR dst_img;
+    GLuint dst_tex;
+    GLuint dst_fbo;
+} OutputBuffer;
+
+static void output_buffer_reset_gpu(OutputBuffer *ob);
+
+struct Output {
+    Window window;
+    Window parent;
+    int is_widget;
+    int inbounds;
+    int root_sc;            /* sc was created from the SurfaceView surface */
+    ASurfaceControl *sc;    /* window layer, or child layer for inbounds widgets */
+    ASurfaceControl *dri_sc;/* DRI3/Present child layer */
+    ANativeWindow *parent_anw; /* ref held while sc is parented to this SurfaceView */
+    int width, height;      /* SurfaceView size for root sc */
+    int base_w, base_h;     /* dimensions of the base buffer (parent local coords) */
+    OutputBuffer bufs[4];   /* 0/1: base software, 2/3: DRI CPU-copy fallback */
+    int next_slot[2];
+    int base_dirty;
+    int dri_dirty;
+    int dri_present;
+    uint64_t generation;
+    pthread_mutex_t lock;
+    int refs;
+    struct Output *next;
+};
+
+static Output *g_outputs = NULL;
+static int g_redrawing = 0;
+
+static void *xcalloc(size_t n, size_t s) {
+    return calloc(n, s);
+}
+
+static int load_android_symbols(void) {
+    if (g_android_symbols_loaded)
         return 1;
+    g_android_symbols_loaded = 1;
 
-    jclass Surface = (*env)->FindClass(env, "android/view/Surface");
-    Surface_release = (*env)->GetMethodID(env, Surface, "release", "()V");
-    Surface_destroy = (*env)->GetMethodID(env, Surface, "destroy", "()V");
-    if (!Surface_release) {
-        loge("Failed to find required Surface.release method. Aborting.\n");
-        abort();
-    }
-    if (!Surface_destroy) {
-        loge("Failed to find required Surface.destroy method. Aborting.\n");
-        abort();
-    }
-
-    global_egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (global_egl_display == EGL_NO_DISPLAY) {
-        logd("Xlorie: Got no EGL display.\n");
-        eglCheckError(__LINE__);
-        return 0;
-    }
-
-    if (eglInitialize(global_egl_display, &major, &minor) != EGL_TRUE) {
-        logd("Xlorie: Unable to initialize EGL\n");
-        eglCheckError(__LINE__);
-        return 0;
-    }
-    logd("Xlorie: Initialized EGL version %d.%d\n", major, minor);
-    eglBindAPI(EGL_OPENGL_ES_API);
-
-    if (eglChooseConfig(global_egl_display, configAttribs, &global_config, 1, &numConfigs) !=
-        EGL_TRUE &&
-        eglChooseConfig(global_egl_display, configAttribs2, &global_config, 1, &numConfigs) !=
-        EGL_TRUE) {
-        logd("Xlorie: eglChooseConfig failed.\n");
-        eglCheckError(__LINE__);
-        return 0;
-    }
-
-    global_ctx = eglCreateContext(global_egl_display, global_config, NULL, ctxattribs);
-    if (global_ctx == EGL_NO_CONTEXT) {
-        logd("Xlorie: eglCreateContext failed.\n");
-        eglCheckError(__LINE__);
-        return 0;
-    }
-    if (eglMakeCurrent(global_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) !=
-        EGL_TRUE) {
-        logd("Xlorie: eglMakeCurrent failed.\n");
-        eglCheckError(__LINE__);
-        return 0;
-    }
-
-    {
-        // Some devices do not support sampling from HAL_PIXEL_FORMAT_BGRA_8888, here we are checking it.
-        const EGLint imageAttributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-        EGLClientBuffer clientBuffer;
-        EGLImageKHR img;
-        AHardwareBuffer *new = NULL;
-        int status;
-        AHardwareBuffer_Desc d0 = {
-                .width = 64,
-                .height = 64,
-                .layers = 1,
-                .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
-                         AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-                .format = AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM
-        };
-
-        status = AHardwareBuffer_allocate(&d0, &new);
-        if (status != 0 || new == NULL) {
-            loge("Failed to allocate native buffer (%p, error %d)", new, status);
-            loge("Forcing legacy drawing");
-            *legacy_drawing = 1;
-            return 1;
-        }
-
-        uint32_t *pixels;
-        if (AHardwareBuffer_lock(new, d0.usage, -1, NULL, (void **) &pixels) == 0) {
-            pixels[0] = 0xAABBCCDD;
-            AHardwareBuffer_unlock(new, NULL);
-        } else {
-            loge("Failed to lock native buffer (%p, error %d)", new, status);
-            loge("Forcing legacy drawing");
-            *legacy_drawing = 1;
-            return 1;
-        }
-
-        clientBuffer = eglGetNativeClientBufferANDROID(new);
-        if (!clientBuffer) {
-            eglCheckError(__LINE__);
-            loge("Failed to obtain EGLClientBuffer from AHardwareBuffer");
-            loge("Forcing legacy drawing");
-            *legacy_drawing = 1;
-            return 1;
-        }
-
-        if (!(img = eglCreateImageKHR(global_egl_display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
-                                      clientBuffer, imageAttributes))) {
-            if (eglGetError() == EGL_BAD_PARAMETER) {
-                loge("Sampling from HAL_PIXEL_FORMAT_BGRA_8888 is not supported, forcing AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM");
-                *flip = 1;
-            } else {
-                loge("Failed to obtain EGLImageKHR from EGLClientBuffer");
-                loge("Forcing legacy drawing");
-                *legacy_drawing = 1;
-            }
-        } else {
-            // For some reason all devices I checked had no GL_EXT_texture_format_BGRA8888 support, but some of them still provided BGRA extension.
-            // EGL does not provide functions to query texture format in runtime.
-            // Workarounds are less performant but at least they let us use Termux:X11 on devices with missing BGRA support.
-            // We handle two cases.
-            // If resulting texture has BGRA format but still drawing RGBA we should flip format to RGBA and flip pixels manually in shader.
-            // In the case if for some reason we can not use HAL_PIXEL_FORMAT_BGRA_8888 we should fallback to legacy drawing method (uploading pixels via glTexImage2D).
-            const EGLint configAttributes[] = {
-                    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-                    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                    EGL_RED_SIZE, 8,
-                    EGL_GREEN_SIZE, 8,
-                    EGL_BLUE_SIZE, 8,
-                    EGL_ALPHA_SIZE, 8,
-                    EGL_NONE
-            };
-            EGLConfig checkcfg = 0;
-            GLuint fbo = 0, texture = 0;
-            if (eglChooseConfig(global_egl_display, configAttributes, &checkcfg, 1, &numConfigs) !=
-                EGL_TRUE) {
-                logd("Xlorie: check eglChooseConfig failed.\n");
-                eglCheckError(__LINE__);
-                return 0;
-            }
-
-            EGLContext testctx = eglCreateContext(global_egl_display, checkcfg, NULL, ctxattribs);
-            if (testctx == EGL_NO_CONTEXT) {
-                logd("Xlorie: check eglCreateContext failed.\n");
-                eglCheckError(__LINE__);
-                return 0;
-            }
-
-            const EGLint pbufferAttributes[] = {
-                    EGL_WIDTH, 64,
-                    EGL_HEIGHT, 64,
-                    EGL_NONE,
-            };
-            EGLSurface checksfc = eglCreatePbufferSurface(global_egl_display, checkcfg,
-                                                          pbufferAttributes);
-
-            if (eglMakeCurrent(global_egl_display, checksfc, checksfc, testctx) != EGL_TRUE) {
-                logd("Xlorie: check eglMakeCurrent failed.\n");
-                eglCheckError(__LINE__);
-                return 0;
-            }
-
-            glActiveTexture(GL_TEXTURE0);
-            checkGlError();
-            glGenTextures(1, &texture);
-            checkGlError();
-            glBindTexture(GL_TEXTURE_2D, texture);
-            checkGlError();
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            checkGlError();
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            checkGlError();
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            checkGlError();
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            checkGlError();
-            glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
-            checkGlError();
-            glGenFramebuffers(1, &fbo);
-            checkGlError();
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-            checkGlError();
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-            checkGlError();
-            uint32_t pixel[64 * 64];
-            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel);
-            checkGlError();
-            if (pixel[0] == 0xAABBCCDD) {
-                logd("Xlorie: GLES draws pixels unchanged, probably system does not support AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM. Forcing bgra.\n");
-                *flip = 1;
-            } else if (pixel[0] != 0xAADDCCBB) {
-                logd("Xlorie: GLES receives broken pixels. Forcing legacy drawing. 0x%X\n",
-                     pixel[0]);
-                *legacy_drawing = 1;
-            }
-            eglMakeCurrent(global_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        }
-    }
+    void *libandroid = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!libandroid)
+        libandroid = RTLD_DEFAULT;
+    g_set_buffer_with_release =
+            (LorieSetBufferWithReleaseFunc)dlsym(libandroid, "ASurfaceTransaction_setBufferWithRelease");
+    if (!g_set_buffer_with_release)
+        g_set_buffer_with_release =
+                (LorieSetBufferWithReleaseFunc)dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setBufferWithRelease");
+    logd("ASurfaceTransaction_setBufferWithRelease=%p", g_set_buffer_with_release);
     return 1;
 }
 
-static void renderer_unset_buffer(void) {
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
-        loge("There is no current context, `renderer_set_buffer` call is cancelled");
-        return;
+static Output *output_find(Window window) {
+    for (Output *o = g_outputs; o; o = o->next) {
+        if (o->window == window)
+            return o;
     }
+    return NULL;
+}
 
-    logd("renderer_set_buffer0");
-    if (image)
-        eglDestroyImageKHR(global_egl_display, image);
-    if (buffer)
-        AHardwareBuffer_release(buffer);
+static Output *output_get(Window window) {
+    Output *o = output_find(window);
+    if (o)
+        return o;
+    o = (Output *)xcalloc(1, sizeof(Output));
+    if (!o)
+        return NULL;
+    o->window = window;
+    o->refs = 1; /* list reference */
+    o->generation = 1;
+    for (int i = 0; i < 4; i++)
+        o->bufs[i].release_fd = -1;
+    pthread_mutex_init(&o->lock, NULL);
+    o->next = g_outputs;
+    g_outputs = o;
+    return o;
+}
 
-    buffer = NULL;
+static void output_ref(Output *o) {
+    if (!o)
+        return;
+    pthread_mutex_lock(&o->lock);
+    o->refs++;
+    pthread_mutex_unlock(&o->lock);
+}
+
+static void output_unref(Output *o) {
+    if (!o)
+        return;
+    int dead = 0;
+    pthread_mutex_lock(&o->lock);
+    o->refs--;
+    if (o->refs <= 0)
+        dead = 1;
+    pthread_mutex_unlock(&o->lock);
+    if (dead) {
+        pthread_mutex_destroy(&o->lock);
+        free(o);
+    }
+}
+
+static void output_reset_pending_locked(Output *o) {
+    for (int i = 0; i < 4; i++) {
+        if (o->bufs[i].release_fd >= 0) {
+            close(o->bufs[i].release_fd);
+            o->bufs[i].release_fd = -1;
+        }
+        o->bufs[i].in_use = 0;
+    }
+}
+
+/* Drop one of our child SurfaceControl layers from SurfaceFlinger.
+ *
+ * ASurfaceControl_release() only drops the client reference. SurfaceFlinger
+ * marks the handle dead but keeps the layer in its hierarchy (and in the GPU
+ * CLIENT composition list) while its parent is still alive: a RequestedLayerState
+ * is only removed when !handleAlive && parentId == UNASSIGNED_LAYER_ID.
+ * Our fde-window/fde-dri layers are children of the long-lived SurfaceView
+ * layer, so releasing them directly leaked one full-screen dead layer per
+ * bind/unbind. Detach to a null parent first (null-parent SurfaceControls do
+ * not appear on display), then release the handle so SurfaceFlinger can
+ * destroy the layer on the next transaction. */
+static void destroy_surface_control(ASurfaceControl **psc) {
+    if (!psc || !*psc)
+        return;
+    ASurfaceControl *sc = *psc;
+    *psc = NULL;
+    ASurfaceTransaction *tx = ASurfaceTransaction_create();
+    if (tx) {
+        ASurfaceTransaction_reparent(tx, sc, NULL);
+        ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+    }
+    ASurfaceControl_release(sc);
+}
+
+static void output_reset_resources(Output *o) {
+    if (!o)
+        return;
+    pthread_mutex_lock(&o->lock);
+    o->generation++;
+    output_reset_pending_locked(o);
+    AHardwareBuffer *oldbufs[4];
+    for (int i = 0; i < 4; i++) {
+        oldbufs[i] = o->bufs[i].buf;
+        o->bufs[i].buf = NULL;
+        o->bufs[i].w = o->bufs[i].h = 0;
+        o->bufs[i].stride = 0;
+    }
+    pthread_mutex_unlock(&o->lock);
+    for (int i = 0; i < 4; i++) {
+        output_buffer_reset_gpu(&o->bufs[i]);
+        if (oldbufs[i])
+            AHardwareBuffer_release(oldbufs[i]);
+    }
+    destroy_surface_control(&o->dri_sc);
+    destroy_surface_control(&o->sc);
+    if (o->parent_anw) {
+        ANativeWindow_release(o->parent_anw);
+        o->parent_anw = NULL;
+    }
+    o->root_sc = 0;
+    o->dri_present = 0;
+    o->base_dirty = 0;
+    o->dri_dirty = 0;
+    o->base_w = 0;
+    o->base_h = 0;
+}
+
+/* Releasing a parent sc implicitly invalidates any inbounds child layers. */
+static void output_reset_children(Window parent_window) {
+    for (Output *o = g_outputs; o; o = o->next) {
+        if (o->is_widget && o->inbounds && o->parent == parent_window && o->sc) {
+            pthread_mutex_lock(&o->lock);
+            o->generation++;
+            output_reset_pending_locked(o);
+            pthread_mutex_unlock(&o->lock);
+            destroy_surface_control(&o->dri_sc);
+            destroy_surface_control(&o->sc);
+            if (o->parent_anw) {
+                ANativeWindow_release(o->parent_anw);
+                o->parent_anw = NULL;
+            }
+            o->base_dirty = 0;
+            o->base_w = 0;
+            o->base_h = 0;
+        }
+    }
+}
+
+static void output_remove(Window window) {
+    Output **pp = &g_outputs;
+    while (*pp) {
+        Output *o = *pp;
+        if (o->window == window) {
+            *pp = o->next;
+            output_reset_resources(o);
+            output_unref(o);
+            return;
+        }
+        pp = &o->next;
+    }
+}
+
+static void output_remove_children(Window parent_window) {
+    Output **pp = &g_outputs;
+    while (*pp) {
+        Output *o = *pp;
+        if (o->parent == parent_window && o->window != parent_window) {
+            *pp = o->next;
+            output_reset_resources(o);
+            output_unref(o);
+            continue;
+        }
+        pp = &o->next;
+    }
+}
+
+static int output_acquire_slot(Output *o, int kind, int *release_fd) {
+    int slot = -1;
+    *release_fd = -1;
+    if (kind < 0 || kind > 1)
+        return -1;
+    int base = kind * 2;
+    pthread_mutex_lock(&o->lock);
+    for (int k = 0; k < 2; k++) {
+        int idx = base + ((o->next_slot[kind] + k) % 2);
+        if (!o->bufs[idx].in_use) {
+            o->bufs[idx].in_use = 1;
+            o->next_slot[kind] = (o->next_slot[kind] + k + 1) % 2;
+            *release_fd = o->bufs[idx].release_fd;
+            o->bufs[idx].release_fd = -1;
+            slot = idx;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&o->lock);
+    return slot;
+}
+
+static void output_release_slot_no_cb(Output *o, int slot, uint64_t generation) {
+    if (!o || slot < 0)
+        return;
+    pthread_mutex_lock(&o->lock);
+    if (o->generation == generation && slot < 4)
+        o->bufs[slot].in_use = 0;
+    pthread_mutex_unlock(&o->lock);
+}
+
+static void output_buffer_release_cb(void *context, int release_fence_fd) {
+    BufferReleaseCtx *ctx = (BufferReleaseCtx *)context;
+    Output *o = ctx ? ctx->out : NULL;
+    if (o) {
+        pthread_mutex_lock(&o->lock);
+        if (o->generation == ctx->generation) {
+            int slot = ctx->slot;
+            if (slot >= 0 && slot < 4) {
+                o->bufs[slot].in_use = 0;
+                if (o->bufs[slot].release_fd >= 0)
+                    close(o->bufs[slot].release_fd);
+                o->bufs[slot].release_fd = release_fence_fd;
+                release_fence_fd = -1;
+            }
+        }
+        pthread_mutex_unlock(&o->lock);
+    }
+    if (release_fence_fd >= 0)
+        close(release_fence_fd);
+    if (o)
+        output_unref(o);
+    free(ctx);
+}
+
+static AHardwareBuffer *output_alloc_ahb(Output *o, int slot, int w, int h, uint32_t *stride_out) {
+    if (w <= 0 || h <= 0 || slot < 0 || slot >= 4)
+        return NULL;
+    OutputBuffer *ob = &o->bufs[slot];
+    if (ob->buf && ob->w == w && ob->h == h) {
+        if (stride_out)
+            *stride_out = ob->stride;
+        return ob->buf;
+    }
+    if (ob->buf) {
+        output_buffer_reset_gpu(ob);
+        AHardwareBuffer_release(ob->buf);
+        ob->buf = NULL;
+        ob->w = ob->h = 0;
+        ob->stride = 0;
+    }
+    AHardwareBuffer_Desc d;
+    memset(&d, 0, sizeof(d));
+    d.width = (uint32_t)w;
+    d.height = (uint32_t)h;
+    d.layers = 1;
+    d.format = AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
+    d.usage = (slot >= 2)
+            ? (FDE_AHB_USAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER)
+            : FDE_AHB_USAGE;
+    AHardwareBuffer *b = NULL;
+    int rc = AHardwareBuffer_allocate(&d, &b);
+    if (rc != 0 || !b) {
+        loge("renderer: AHardwareBuffer_allocate %dx%d failed rc=%d", w, h, rc);
+        return NULL;
+    }
+    AHardwareBuffer_Desc out;
+    memset(&out, 0, sizeof(out));
+    AHardwareBuffer_describe(b, &out);
+    ob->buf = b;
+    ob->w = w;
+    ob->h = h;
+    ob->stride = out.stride * 4;
+    if (stride_out)
+        *stride_out = ob->stride;
+    return b;
+}
+
+static void wait_release_fd(int fd) {
+    if (fd < 0)
+        return;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, 50);
+    if (rc <= 0)
+        logw("renderer: release fence wait rc=%d", rc);
+    close(fd);
+}
+
+static int submit_buffer(Output *o, ASurfaceControl *sc, AHardwareBuffer *buf,
+                         int src_w, int src_h, int dst_x, int dst_y, int dst_w, int dst_h,
+                         int z_order, int transparency, int acquire_fence_fd, int slot) {
+    uint64_t gen = 0;
+    if (slot >= 0 && o) {
+        pthread_mutex_lock(&o->lock);
+        gen = o->generation;
+        pthread_mutex_unlock(&o->lock);
+    }
+    if (!sc || !buf || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0) {
+        if (acquire_fence_fd >= 0)
+            close(acquire_fence_fd);
+        if (slot >= 0 && o)
+            output_release_slot_no_cb(o, slot, gen);
+        return 0;
+    }
+    ASurfaceTransaction *tx = ASurfaceTransaction_create();
+    if (!tx) {
+        loge("renderer: ASurfaceTransaction_create failed");
+        if (acquire_fence_fd >= 0)
+            close(acquire_fence_fd);
+        if (slot >= 0 && o)
+            output_release_slot_no_cb(o, slot, gen);
+        return 0;
+    }
+    LorieARect src = {0, 0, src_w, src_h};
+    LorieARect dst = {dst_x, dst_y, dst_x + dst_w, dst_y + dst_h};
+    ASurfaceTransaction_setGeometry(tx, sc, &src, &dst, 0);
+    ASurfaceTransaction_setVisibility(tx, sc, LORIE_ASURFACE_SHOW);
+    ASurfaceTransaction_setBufferTransparency(tx, sc, (int8_t)transparency);
+    if (z_order != INT32_MIN)
+        ASurfaceTransaction_setZOrder(tx, sc, z_order);
+
+    if (slot >= 0 && o) {
+        if (g_set_buffer_with_release) {
+            BufferReleaseCtx *ctx = (BufferReleaseCtx *)xcalloc(1, sizeof(BufferReleaseCtx));
+            if (!ctx) {
+                ASurfaceTransaction_delete(tx);
+                if (acquire_fence_fd >= 0)
+                    close(acquire_fence_fd);
+                output_release_slot_no_cb(o, slot, gen);
+                return 0;
+            }
+            ctx->out = o;
+            ctx->slot = slot;
+            ctx->generation = gen;
+            output_ref(o);
+            /* The framework takes ownership of acquire_fence_fd (closes it). */
+            g_set_buffer_with_release(tx, sc, buf, acquire_fence_fd, ctx, output_buffer_release_cb);
+            acquire_fence_fd = -1;
+        } else {
+            ASurfaceTransaction_setBuffer(tx, sc, buf, acquire_fence_fd);
+            acquire_fence_fd = -1;
+        }
+    } else {
+        ASurfaceTransaction_setBuffer(tx, sc, buf, acquire_fence_fd);
+        acquire_fence_fd = -1;
+    }
+    ASurfaceTransaction_apply(tx);
+    ASurfaceTransaction_delete(tx);
+    if (acquire_fence_fd >= 0)
+        close(acquire_fence_fd);
+    if (slot >= 0 && o && !g_set_buffer_with_release)
+        output_release_slot_no_cb(o, slot, gen);
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pixel copy helpers. */
+
+static void copy_pixels(void *dst, uint32_t dst_stride, const uint8_t *src, uint32_t src_stride,
+                        int w, int h, int force_opaque) {
+    if (!dst || !src || w <= 0 || h <= 0)
+        return;
+    size_t row = (size_t)w * 4;
+    if (src_stride < row)
+        src_stride = (uint32_t)row;
+    if (dst_stride < row)
+        dst_stride = (uint32_t)row;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *srow = src + (size_t)y * src_stride;
+        uint8_t *drow = (uint8_t *)dst + (size_t)y * dst_stride;
+        if (!force_opaque) {
+            memcpy(drow, srow, row);
+        } else {
+#ifdef __aarch64__
+            const uint32_t *s = (const uint32_t *)srow;
+            uint32_t *d = (uint32_t *)drow;
+            int n = w;
+            uint32x4_t alpha = vdupq_n_u32(0xFF000000u);
+            while (n >= 4) {
+                vst1q_u32(d, vorrq_u32(vld1q_u32(s), alpha));
+                s += 4;
+                d += 4;
+                n -= 4;
+            }
+            while (n-- > 0)
+                *d++ = *s++ | 0xFF000000u;
+#else
+            const uint32_t *s = (const uint32_t *)srow;
+            uint32_t *d = (uint32_t *)drow;
+            for (int x = 0; x < w; x++)
+                d[x] = s[x] | 0xFF000000u;
+#endif
+        }
+    }
+}
+
+static AHardwareBuffer *g_black_ahb = NULL;
+
+static AHardwareBuffer *get_black_ahb(void) {
+    if (g_black_ahb)
+        return g_black_ahb;
+    AHardwareBuffer_Desc d;
+    memset(&d, 0, sizeof(d));
+    d.width = 1;
+    d.height = 1;
+    d.layers = 1;
+    d.format = AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
+    d.usage = FDE_AHB_USAGE;
+    AHardwareBuffer *b = NULL;
+    if (AHardwareBuffer_allocate(&d, &b) != 0 || !b)
+        return NULL;
+    void *p = NULL;
+    if (AHardwareBuffer_lock(b, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &p) == 0 && p) {
+        *(uint32_t *)p = 0xFF000000u;
+        AHardwareBuffer_unlock(b, NULL);
+    }
+    g_black_ahb = b;
+    return b;
+}
+
+/* Submit an X pixmap to sc, either by exporting the pixmap's AHB directly
+ * (DRI3 export path) or by copying into a double-buffered AHB. */
+static int submit_pixmap(Output *out, ASurfaceControl *sc, PixmapPtr pix,
+                         int dst_x, int dst_y, int dst_w, int dst_h,
+                         int z_order, int allow_direct, int force_alpha_mode) {
+    if (!out || !sc || !pix)
+        return 0;
+    int pw = (int)pix->drawable.width;
+    int ph = (int)pix->drawable.height;
+    if (pw <= 0 || ph <= 0)
+        return 0;
+    int depth = (int)pix->drawable.depth;
+    int translucent = (depth == 32) || force_alpha_mode;
+    int transparency = translucent ? LORIE_ASURFACE_TRANSPARENCY_TRANSLUCENT
+                                   : LORIE_ASURFACE_TRANSPARENCY_OPAQUE;
+    if (allow_direct) {
+        AHardwareBuffer *export_ahb = lorie_export_pixmap_get_ahb(pix);
+        if (export_ahb) {
+            AHardwareBuffer_Desc desc;
+            memset(&desc, 0, sizeof(desc));
+            AHardwareBuffer_describe(export_ahb, &desc);
+            if (desc.width > 0 && desc.height > 0) {
+                return submit_buffer(out, sc, export_ahb, (int)desc.width, (int)desc.height,
+                                     dst_x, dst_y, dst_w, dst_h, z_order, transparency, -1, -1);
+            }
+        }
+    }
+    const uint8_t *src = (const uint8_t *)pix->devPrivate.ptr;
+    uint32_t src_stride = (uint32_t)pix->devKind;
+    if (!src)
+        return 0;
+
+    int release_fd = -1;
+    int slot = output_acquire_slot(out, 0, &release_fd);
+    if (slot < 0)
+        return 0; /* both buffers still in flight; keep dirty and retry */
+    wait_release_fd(release_fd);
+
+    uint32_t dst_stride = 0;
+    AHardwareBuffer *buf = output_alloc_ahb(out, slot, pw, ph, &dst_stride);
+    if (!buf) {
+        output_release_slot_no_cb(out, slot, out->generation);
+        return 0;
+    }
+    void *mapped = NULL;
+    int rc = AHardwareBuffer_lock(buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &mapped);
+    if (rc != 0 || !mapped) {
+        loge("renderer: AHardwareBuffer_lock failed rc=%d", rc);
+        output_release_slot_no_cb(out, slot, out->generation);
+        return 0;
+    }
+    copy_pixels(mapped, dst_stride, src, src_stride, pw, ph, depth != 32);
+    AHardwareBuffer_unlock(buf, NULL);
+    return submit_buffer(out, sc, buf, pw, ph, dst_x, dst_y, dst_w, dst_h,
+                         z_order, transparency, -1, slot);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Per-window updates. */
+
+static int update_base(Output *out, WindAttribute *attr) {
+    if (!attr->pWin)
+        return 1;
+    /* attr->pWin can name a WindowRec that DestroyWindow already freed: the
+     * Java side deletes the attr only after processing DestroyNotify, and a
+     * queued set_window_each can even re-publish a stale pointer. Re-resolve
+     * the window by XID (this runs on the server thread) and drop the update
+     * if the window no longer exists. */
+    WindowPtr pWin = attr->pWin;
+    if (dixLookupWindow(&pWin, attr->window, serverClient, DixGetAttrAccess) != Success)
+        return 1;
+    PixmapPtr pix = (PixmapPtr)(*pScreenPtr->GetWindowPixmap)(pWin);
+    if (!pix || (pix->drawable.width == 0 || pix->drawable.height == 0) ||
+        (!pix->devPrivate.ptr && !lorie_export_pixmap_get_ahb(pix))) {
+        AHardwareBuffer *black = get_black_ahb();
+        if (black) {
+            out->base_w = out->width;
+            out->base_h = out->height;
+            submit_buffer(out, out->sc, black, 1, 1, 0, 0, out->width, out->height,
+                          0, LORIE_ASURFACE_TRANSPARENCY_OPAQUE, -1, -1);
+        }
+        return 1;
+    }
+    int pw = (int)pix->drawable.width;
+    int ph = (int)pix->drawable.height;
+    AHardwareBuffer *exp = lorie_export_pixmap_get_ahb(pix);
+    if (exp) {
+        AHardwareBuffer_Desc d;
+        memset(&d, 0, sizeof(d));
+        AHardwareBuffer_describe(exp, &d);
+        if (d.width > 0 && d.height > 0) {
+            out->base_w = (int)d.width;
+            out->base_h = (int)d.height;
+        } else {
+            out->base_w = pw;
+            out->base_h = ph;
+        }
+    } else {
+        out->base_w = pw;
+        out->base_h = ph;
+    }
+    int dw = out->width > 0 ? out->width : pw;
+    int dh = out->height > 0 ? out->height : ph;
+    return submit_pixmap(out, out->sc, pix, 0, 0, dw, dh, 0, 1, 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Minimal EGL offscreen blitter used only to import DRI3 dmabufs.
+ * Host GPU dmabufs may be tiled even when DRI3 advertises a linear modifier;
+ * CPU row copies then read tiled memory.  A GPU texture import (EGLImage)
+ * samples the buffer with the driver's real layout and blits it into a normal
+ * AHardwareBuffer which SurfaceFlinger/RenderEngine can safely composite. */
+static EGLDisplay g_blit_dpy = EGL_NO_DISPLAY;
+static EGLContext g_blit_ctx = EGL_NO_CONTEXT;
+static EGLSurface g_blit_surf = EGL_NO_SURFACE;
+static GLuint g_blit_prog = 0;
+static GLuint g_blit_vbo = 0;
+static GLint g_blit_pos = -1, g_blit_coord = -1, g_blit_sampler = -1;
+static int g_blit_state = 0; /* 0 untried, 1 ok, -1 failed */
+/* 0 = not tried yet, 1 = EGL_ANDROID_native_fence_sync works, -1 = unsupported */
+static int g_native_fence_state = 0;
+/* Resolved dynamically: eglDupNativeFenceFDANDROID is not in the NDK stub
+ * library (API 30+ extension entry point), so dlsym/eglGetProcAddress it. */
+typedef EGLSyncKHR (*PFN_eglCreateSyncKHR)(EGLDisplay, EGLenum, const EGLint *);
+typedef EGLBoolean (*PFN_eglDestroySyncKHR)(EGLDisplay, EGLSyncKHR);
+typedef EGLint (*PFN_eglDupNativeFenceFDANDROID)(EGLDisplay, EGLSyncKHR);
+static PFN_eglCreateSyncKHR p_eglCreateSyncKHR = NULL;
+static PFN_eglDestroySyncKHR p_eglDestroySyncKHR = NULL;
+static PFN_eglDupNativeFenceFDANDROID p_eglDupNativeFenceFDANDROID = NULL;
+
+/* Cached source textures keyed by the dma-buf object identity (st_dev/st_ino).
+ * X11 Present clients cycle through a small pool of GBM buffers; without this
+ * cache every frame called eglCreateImageKHR and issued ~15+ DRM ioctls on the
+ * X server main thread. */
+#define SRC_TEX_CACHE_SIZE 8
+typedef struct {
+    int used;
+    dev_t dev;
+    ino_t ino;
+    int fd;
+    int width, height, depth;
+    uint32_t stride;
+    uint64_t modifier;
+    EGLImageKHR img;
+    GLuint tex;
+    uint64_t last_used;
+} SrcTexCacheEntry;
+static SrcTexCacheEntry g_src_tex_cache[SRC_TEX_CACHE_SIZE];
+static uint64_t g_src_tex_tick = 0;
+
+static void output_buffer_reset_gpu(OutputBuffer *ob) {
+    if (!ob)
+        return;
+    if (!ob->dst_img && !ob->dst_tex && !ob->dst_fbo)
+        return;
+    if (g_blit_state == 1) {
+        eglMakeCurrent(g_blit_dpy, g_blit_surf, g_blit_surf, g_blit_ctx);
+        if (ob->dst_fbo)
+            glDeleteFramebuffers(1, &ob->dst_fbo);
+        if (ob->dst_tex)
+            glDeleteTextures(1, &ob->dst_tex);
+        if (ob->dst_img)
+            eglDestroyImageKHR(g_blit_dpy, ob->dst_img);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    ob->dst_img = EGL_NO_IMAGE_KHR;
+    ob->dst_tex = 0;
+    ob->dst_fbo = 0;
+}
+
+static GLuint blit_compile(GLenum type, const char *src) {
+    GLuint sh = glCreateShader(type);
+    if (!sh)
+        return 0;
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[256];
+        glGetShaderInfoLog(sh, sizeof(log), NULL, log);
+        loge("renderer: blit shader compile failed: %s", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+static int egl_blitter_init(void) {
+    if (g_blit_state)
+        return g_blit_state > 0;
+    g_blit_state = -1;
+    g_blit_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (g_blit_dpy == EGL_NO_DISPLAY ||
+        !eglInitialize(g_blit_dpy, NULL, NULL)) {
+        loge("renderer: egl blitter init display failed");
+        return 0;
+    }
+    eglBindAPI(EGL_OPENGL_ES_API);
+    const EGLint cfg_attr[] = {
+            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8, EGL_NONE
+    };
+    EGLConfig cfg = NULL;
+    EGLint ncfg = 0;
+    if (!eglChooseConfig(g_blit_dpy, cfg_attr, &cfg, 1, &ncfg) || ncfg <= 0) {
+        loge("renderer: egl blitter chooseConfig failed");
+        return 0;
+    }
+    const EGLint pb_attr[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    g_blit_surf = eglCreatePbufferSurface(g_blit_dpy, cfg, pb_attr);
+    const EGLint ctx_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    g_blit_ctx = eglCreateContext(g_blit_dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
+    if (g_blit_surf == EGL_NO_SURFACE || g_blit_ctx == EGL_NO_CONTEXT ||
+        !eglMakeCurrent(g_blit_dpy, g_blit_surf, g_blit_surf, g_blit_ctx)) {
+        loge("renderer: egl blitter context failed");
+        return 0;
+    }
+    static const char vs_src[] =
+            "attribute vec4 position;\n"
+            "attribute vec2 texcoord;\n"
+            "varying vec2 v_texcoord;\n"
+            "void main() { v_texcoord = texcoord; gl_Position = position; }\n";
+    static const char fs_src[] =
+            "precision mediump float;\n"
+            "varying vec2 v_texcoord;\n"
+            "uniform sampler2D tex;\n"
+            "void main() { gl_FragColor = texture2D(tex, v_texcoord); }\n";
+    GLuint vs = blit_compile(GL_VERTEX_SHADER, vs_src);
+    GLuint fs = blit_compile(GL_FRAGMENT_SHADER, fs_src);
+    if (!vs || !fs)
+        return 0;
+    g_blit_prog = glCreateProgram();
+    glAttachShader(g_blit_prog, vs);
+    glAttachShader(g_blit_prog, fs);
+    glLinkProgram(g_blit_prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(g_blit_prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[256];
+        glGetProgramInfoLog(g_blit_prog, sizeof(log), NULL, log);
+        loge("renderer: blit link failed: %s", log);
+        return 0;
+    }
+    g_blit_pos = glGetAttribLocation(g_blit_prog, "position");
+    g_blit_coord = glGetAttribLocation(g_blit_prog, "texcoord");
+    g_blit_sampler = glGetUniformLocation(g_blit_prog, "tex");
+    static const GLfloat verts[] = {
+            -1.f, -1.f, 0.f, 0.f, 0.f,
+             1.f, -1.f, 0.f, 1.f, 0.f,
+            -1.f,  1.f, 0.f, 0.f, 1.f,
+             1.f,  1.f, 0.f, 1.f, 1.f,
+    };
+    glGenBuffers(1, &g_blit_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_blit_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    for (int i = 0; i < SRC_TEX_CACHE_SIZE; i++) {
+        g_src_tex_cache[i].used = 0;
+        g_src_tex_cache[i].fd = -1;
+        g_src_tex_cache[i].img = EGL_NO_IMAGE_KHR;
+    }
+    const char *egl_ext = eglQueryString(g_blit_dpy, EGL_EXTENSIONS);
+    p_eglCreateSyncKHR = (PFN_eglCreateSyncKHR)eglGetProcAddress("eglCreateSyncKHR");
+    p_eglDestroySyncKHR = (PFN_eglDestroySyncKHR)eglGetProcAddress("eglDestroySyncKHR");
+    p_eglDupNativeFenceFDANDROID =
+            (PFN_eglDupNativeFenceFDANDROID)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+    if (!p_eglCreateSyncKHR || !p_eglDestroySyncKHR || !p_eglDupNativeFenceFDANDROID) {
+        void *libegl = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        void *h = libegl ? libegl : RTLD_DEFAULT;
+        if (!p_eglCreateSyncKHR)
+            p_eglCreateSyncKHR = (PFN_eglCreateSyncKHR)dlsym(h, "eglCreateSyncKHR");
+        if (!p_eglDestroySyncKHR)
+            p_eglDestroySyncKHR = (PFN_eglDestroySyncKHR)dlsym(h, "eglDestroySyncKHR");
+        if (!p_eglDupNativeFenceFDANDROID)
+            p_eglDupNativeFenceFDANDROID =
+                    (PFN_eglDupNativeFenceFDANDROID)dlsym(h, "eglDupNativeFenceFDANDROID");
+    }
+    if (!egl_ext || !strstr(egl_ext, "EGL_ANDROID_native_fence_sync") ||
+        !p_eglCreateSyncKHR || !p_eglDestroySyncKHR || !p_eglDupNativeFenceFDANDROID) {
+        g_native_fence_state = -1;
+        loge("renderer: EGL_ANDROID_native_fence_sync unavailable, DRI blits will glFinish");
+    }
+    __android_log_print(ANDROID_LOG_INFO, "fde_renderer",
+                        "egl blitter ready, native_fence=%d", g_native_fence_state >= 0);
+    g_blit_state = 1;
+    logd("renderer: egl blitter initialized");
+    return 1;
+}
+
+static void src_tex_cache_drop(SrcTexCacheEntry *e) {
+    if (!e->used)
+        return;
+    if (g_blit_state == 1) {
+        if (e->tex)
+            glDeleteTextures(1, &e->tex);
+        if (e->img)
+            eglDestroyImageKHR(g_blit_dpy, e->img);
+    }
+    if (e->fd >= 0)
+        close(e->fd);
+    e->used = 0;
+    e->fd = -1;
+    e->tex = 0;
+    e->img = EGL_NO_IMAGE_KHR;
+}
+
+static GLuint src_tex_cache_get(int src_fd, int width, int height, int depth,
+                                uint32_t stride, uint64_t modifier) {
+    struct stat st;
+    if (fstat(src_fd, &st) != 0)
+        return 0;
+    for (int i = 0; i < SRC_TEX_CACHE_SIZE; i++) {
+        SrcTexCacheEntry *e = &g_src_tex_cache[i];
+        if (e->used && e->dev == st.st_dev && e->ino == st.st_ino &&
+            e->width == width && e->height == height && e->depth == depth &&
+            e->stride == stride && e->modifier == modifier) {
+            e->last_used = ++g_src_tex_tick;
+            return e->tex;
+        }
+    }
+    int victim = -1;
+    for (int i = 0; i < SRC_TEX_CACHE_SIZE; i++) {
+        if (!g_src_tex_cache[i].used) {
+            victim = i;
+            break;
+        }
+        if (victim < 0 ||
+            g_src_tex_cache[i].last_used < g_src_tex_cache[victim].last_used)
+            victim = i;
+    }
+    if (victim < 0)
+        return 0;
+    SrcTexCacheEntry *e = &g_src_tex_cache[victim];
+    src_tex_cache_drop(e);
+    int fd = dup(src_fd);
+    if (fd < 0)
+        return 0;
+    while (glGetError() != GL_NO_ERROR) {}
+    EGLint fourcc = depth == 32 ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888;
+    EGLint src_attrs[] = {
+            EGL_WIDTH, width,
+            EGL_HEIGHT, height,
+            EGL_LINUX_DRM_FOURCC_EXT, fourcc,
+            EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride,
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(modifier & 0xffffffffu),
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(modifier >> 32),
+            EGL_NONE
+    };
+    EGLImageKHR img = eglCreateImageKHR(g_blit_dpy, EGL_NO_CONTEXT,
+                                        EGL_LINUX_DMA_BUF_EXT, NULL, src_attrs);
+    if (img == EGL_NO_IMAGE_KHR) {
+        loge("renderer: blit eglCreateImage dmabuf failed err=%x", eglGetError());
+        close(fd);
+        return 0;
+    }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        loge("renderer: blit bind src texture failed err=%x", err);
+        glDeleteTextures(1, &tex);
+        eglDestroyImageKHR(g_blit_dpy, img);
+        close(fd);
+        return 0;
+    }
+    e->used = 1;
+    e->dev = st.st_dev;
+    e->ino = st.st_ino;
+    e->fd = fd;
+    e->width = width;
+    e->height = height;
+    e->depth = depth;
+    e->stride = stride;
+    e->modifier = modifier;
+    e->img = img;
+    e->tex = tex;
+    e->last_used = ++g_src_tex_tick;
+    return tex;
+}
+
+static GLuint egl_blit_get_dst_tex(OutputBuffer *dst_ob) {
+    if (!dst_ob || !dst_ob->buf)
+        return 0;
+    if (dst_ob->dst_img && dst_ob->dst_tex && dst_ob->dst_fbo)
+        return dst_ob->dst_tex;
+    if (dst_ob->dst_img) {
+        output_buffer_reset_gpu(dst_ob);
+    }
+    while (glGetError() != GL_NO_ERROR) {}
+    EGLClientBuffer dst_cb = eglGetNativeClientBufferANDROID(dst_ob->buf);
+    EGLint dst_img_attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    EGLImageKHR dst_img = dst_cb ? eglCreateImageKHR(g_blit_dpy, EGL_NO_CONTEXT,
+                                                     EGL_NATIVE_BUFFER_ANDROID,
+                                                     dst_cb, dst_img_attrs)
+                                 : EGL_NO_IMAGE_KHR;
+    if (dst_img == EGL_NO_IMAGE_KHR) {
+        loge("renderer: blit eglCreateImage dst failed err=%x", eglGetError());
+        return 0;
+    }
+    GLuint dst_tex = 0;
+    glGenTextures(1, &dst_tex);
+    glBindTexture(GL_TEXTURE_2D, dst_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, dst_img);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        loge("renderer: blit bind dst texture failed err=%x", err);
+        glDeleteTextures(1, &dst_tex);
+        eglDestroyImageKHR(g_blit_dpy, dst_img);
+        return 0;
+    }
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0);
+    GLenum fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (fbo_status != GL_FRAMEBUFFER_COMPLETE) {
+        loge("renderer: blit fbo incomplete %x", fbo_status);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &dst_tex);
+        eglDestroyImageKHR(g_blit_dpy, dst_img);
+        return 0;
+    }
+    dst_ob->dst_img = dst_img;
+    dst_ob->dst_tex = dst_tex;
+    dst_ob->dst_fbo = fbo;
+    return dst_tex;
+}
+
+static int egl_blit_dmabuf_to_ahb(int src_fd, uint32_t src_stride,
+                                  int width, int height, int depth, uint64_t modifier,
+                                  OutputBuffer *dst_ob, int *acquire_fence_out) {
+    if (acquire_fence_out)
+        *acquire_fence_out = -1;
+    if (!dst_ob || !dst_ob->buf)
+        return 0;
+    if (!egl_blitter_init())
+        return 0;
+    if (!eglMakeCurrent(g_blit_dpy, g_blit_surf, g_blit_surf, g_blit_ctx))
+        return 0;
+    if (src_fd < 0)
+        return 0;
+    GLuint src_tex = src_tex_cache_get(src_fd, width, height, depth, src_stride, modifier);
+    if (!src_tex)
+        return 0;
+    GLuint dst_tex = egl_blit_get_dst_tex(dst_ob);
+    if (!dst_tex)
+        return 0;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, dst_ob->dst_fbo);
+    glViewport(0, 0, width, height);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glUseProgram(g_blit_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glUniform1i(g_blit_sampler, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, g_blit_vbo);
+    glEnableVertexAttribArray((GLuint)g_blit_pos);
+    glVertexAttribPointer((GLuint)g_blit_pos, 3, GL_FLOAT, GL_FALSE,
+                          5 * sizeof(GLfloat), (const void *)0);
+    glEnableVertexAttribArray((GLuint)g_blit_coord);
+    glVertexAttribPointer((GLuint)g_blit_coord, 2, GL_FLOAT, GL_FALSE,
+                          5 * sizeof(GLfloat), (const void *)(3 * sizeof(GLfloat)));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray((GLuint)g_blit_pos);
+    glDisableVertexAttribArray((GLuint)g_blit_coord);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    int fence_fd = -1;
+    if (g_native_fence_state >= 0 && p_eglCreateSyncKHR &&
+        p_eglDestroySyncKHR && p_eglDupNativeFenceFDANDROID) {
+        EGLSyncKHR sync = p_eglCreateSyncKHR(g_blit_dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        if (sync != EGL_NO_SYNC_KHR) {
+            glFlush();
+            fence_fd = p_eglDupNativeFenceFDANDROID(g_blit_dpy, sync);
+            p_eglDestroySyncKHR(g_blit_dpy, sync);
+            if (fence_fd == EGL_NO_NATIVE_FENCE_FD_ANDROID || fence_fd < 0) {
+                fence_fd = -1;
+                g_native_fence_state = -1;
+            } else {
+                g_native_fence_state = 1;
+            }
+        } else {
+            g_native_fence_state = -1;
+        }
+    }
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        loge("renderer: blit draw gl error %x", err);
+        if (fence_fd >= 0) {
+            close(fence_fd);
+            fence_fd = -1;
+        }
+        /* GPU may still read dst_ob->buf; finish before releasing the slot. */
+        glFinish();
+        return 0;
+    }
+    if (fence_fd < 0)
+        glFinish(); /* no native fence support: keep the old synchronous handoff */
+    if (acquire_fence_out)
+        *acquire_fence_out = fence_fd;
+    else if (fence_fd >= 0)
+        close(fence_fd);
+    return 1;
+}
+
+static int update_dri(Output *out, WindAttribute *attr) {
+    if (attr->dri_fd < 0 || !attr->dri_pWin)
+        return 1;
+    if (!out->sc)
+        return 0;
+    if (!out->dri_sc) {
+        out->dri_sc = ASurfaceControl_create(out->sc, "fde-dri");
+        if (!out->dri_sc) {
+            loge("renderer: ASurfaceControl_create dri failed win=%lx", (unsigned long)attr->window);
+            return 0;
+        }
+    }
+    int src_w = attr->dri_width;
+    int src_h = attr->dri_height;
+    if (src_w <= 0 || src_h <= 0) {
+        src_w = (int)attr->dri_pWin->drawable.width;
+        src_h = (int)attr->dri_pWin->drawable.height;
+    }
+    if (src_w <= 0 || src_h <= 0)
+        return 1;
+    /* Child ASurfaceControl coordinates live in the parent's local buffer
+     * coordinate space (confirmed on device with a scaled parent layer), so
+     * convert window-space offsets through the base buffer dimensions. */
+    float bw = out->base_w > 0 ? (float)out->base_w
+                               : (out->width > 0 ? (float)out->width : (float)src_w);
+    float bh = out->base_h > 0 ? (float)out->base_h
+                               : (out->height > 0 ? (float)out->height : (float)src_h);
+    float aw = attr->width > 0 ? attr->width : bw;
+    float ah = attr->height > 0 ? attr->height : bh;
+    float sx = bw / aw;
+    float sy = bh / ah;
+    int dx = (int)lroundf(attr->dri_x * sx);
+    int dy = (int)lroundf(attr->dri_y * sy);
+    int dw = (int)lroundf((float)attr->dri_pWin->drawable.width * sx);
+    int dh = (int)lroundf((float)attr->dri_pWin->drawable.height * sy);
+    if (dw <= 0 || dh <= 0) {
+        dw = src_w;
+        dh = src_h;
+    }
+    int depth = (int)attr->dri_pWin->drawable.depth;
+    int transparency = depth == 32 ? LORIE_ASURFACE_TRANSPARENCY_TRANSLUCENT
+                                   : LORIE_ASURFACE_TRANSPARENCY_OPAQUE;
+
+    int release_fd = -1;
+    int slot = output_acquire_slot(out, 1, &release_fd);
+    if (slot < 0)
+        return 0;
+    wait_release_fd(release_fd);
+    uint32_t dst_stride = 0;
+    AHardwareBuffer *dst = output_alloc_ahb(out, slot, src_w, src_h, &dst_stride);
+    if (!dst) {
+        output_release_slot_no_cb(out, slot, out->generation);
+        return 0;
+    }
+    uint32_t src_stride = attr->dri_stride;
+    if (src_stride < (uint32_t)src_w * 4)
+        src_stride = (uint32_t)src_w * 4;
+    uint64_t modifier = attr->dri_modifier;
+    if (modifier == DRM_FORMAT_MOD_INVALID) {
+        /* Older clients that do not send a modifier on this platform still
+         * allocate Vivante super-tiled GL buffers. */
+        modifier = FDE_DRM_FORMAT_MOD_VIVANTE_SUPER_TILED;
+    }
+    int acquire_fd = -1;
+    int blit_ok = egl_blit_dmabuf_to_ahb(attr->dri_fd, src_stride, src_w, src_h,
+                                         depth, modifier, &out->bufs[slot], &acquire_fd);
+    if (!blit_ok && modifier == 0) {
+        /* CPU fallback for plain linear dmabufs. */
+        size_t map_size = (size_t)src_stride * (size_t)src_h;
+        void *src_ptr = mmap(NULL, map_size, PROT_READ, MAP_SHARED, attr->dri_fd, 0);
+        if (src_ptr != MAP_FAILED) {
+            void *dst_ptr = NULL;
+            if (AHardwareBuffer_lock(dst, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+                                     -1, NULL, &dst_ptr) == 0 && dst_ptr) {
+                copy_pixels(dst_ptr, dst_stride, (const uint8_t *)src_ptr, src_stride,
+                            src_w, src_h, depth != 32);
+                AHardwareBuffer_unlock(dst, NULL);
+                blit_ok = 1;
+            }
+            munmap(src_ptr, map_size);
+        }
+    }
+    if (!blit_ok) {
+        if (acquire_fd >= 0)
+            close(acquire_fd);
+        loge("renderer: DRI blit failed win=%lx %dx%d mod=0x%llx",
+             (unsigned long)attr->window, src_w, src_h, (unsigned long long)modifier);
+        output_release_slot_no_cb(out, slot, out->generation);
+        return 0;
+    }
+    if (!submit_buffer(out, out->dri_sc, dst, src_w, src_h, dx, dy, dw, dh,
+                       5, transparency, acquire_fd, slot))
+        return 0;
+    out->dri_present = 1;
+    return 1;
+}
+
+static int ensure_widget_output(Output *parent_out, WindAttribute *attr, Widget *w, int index) {
+    Output *wout = output_get(w->window);
+    if (!wout)
+        return 0;
+    wout->is_widget = 1;
+    wout->inbounds = w->inbounds ? 1 : 0;
+    wout->parent = attr->window;
+    if (!wout->sc && w->inbounds) {
+        if (!parent_out || !parent_out->sc)
+            return 0;
+        wout->sc = ASurfaceControl_create(parent_out->sc, "fde-widget");
+        if (!wout->sc)
+            return 0;
+        wout->root_sc = 0;
+        wout->base_dirty = 1;
+    }
+    if (!wout->sc)
+        return 0;
+    return 1;
+}
+
+static int update_widget(Output *wout, WindAttribute *attr, Output *parent_out, Widget *w, int index) {
+    if (!w->pWin)
+        return 1;
+    PixmapPtr pix = (PixmapPtr)(*pScreenPtr->GetWindowPixmap)(w->pWin);
+    if (!pix || pix->drawable.width == 0 || pix->drawable.height == 0 ||
+        (!pix->devPrivate.ptr && !lorie_export_pixmap_get_ahb(pix)))
+        return 1;
+    if (w->inbounds) {
+        if (!parent_out || !parent_out->sc)
+            return 0;
+        float bw = parent_out->base_w > 0 ? (float)parent_out->base_w
+                                          : (parent_out->width > 0 ? (float)parent_out->width : (float)pix->drawable.width);
+        float bh = parent_out->base_h > 0 ? (float)parent_out->base_h
+                                          : (parent_out->height > 0 ? (float)parent_out->height : (float)pix->drawable.height);
+        float aw = attr->width > 0 ? attr->width : bw;
+        float ah = attr->height > 0 ? attr->height : bh;
+        float sx = bw / aw;
+        float sy = bh / ah;
+        int dx = (int)lroundf((w->offset_x - attr->offset_x) * sx);
+        int dy = (int)lroundf((w->offset_y - attr->offset_y) * sy);
+        int dw = (int)lroundf((w->width > 0 ? w->width : pix->drawable.width) * sx);
+        int dh = (int)lroundf((w->height > 0 ? w->height : pix->drawable.height) * sy);
+        return submit_pixmap(wout, wout->sc, pix, dx, dy, dw, dh, 10 + index, 1,
+                             w->has_alpha ? 1 : 0);
+    }
+    int dw = wout->width > 0 ? wout->width : (int)pix->drawable.width;
+    int dh = wout->height > 0 ? wout->height : (int)pix->drawable.height;
+    return submit_pixmap(wout, wout->sc, pix, 0, 0, dw, dh, 0, 1, w->has_alpha ? 1 : 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Public renderer API. */
+
+int renderer_init(JNIEnv *env, int *legacy_drawing, uint8_t *flip) {
+    (void)env;
+    if (legacy_drawing)
+        *legacy_drawing = 0;
+    if (flip)
+        *flip = 0;
+    load_android_symbols();
+    logd("renderer_init: ASurfaceControl backend");
+    return 1;
 }
 
 void renderer_set_buffer(JNIEnv *env, AHardwareBuffer *buf) {
-    logd("renderer_set_buffer");
-    const EGLint imageAttributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-    EGLClientBuffer clientBuffer;
-    AHardwareBuffer_Desc desc = {0};
-    uint8_t flip = 0;
-
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
-        loge("There is no current context, `renderer_set_buffer` call is cancelled");
-        return;
-    }
-
-    renderer_unset_buffer();
-
-    buffer = buf;
-
-    glBindTexture(GL_TEXTURE_2D, display_rect.id);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    checkGlError();
-    logd("renderer_set_buffer 1");
-
-    if (buffer) {
-        AHardwareBuffer_acquire(buffer);
-        AHardwareBuffer_describe(buffer, &desc);
-        logd("renderer_set_buffer width:%d height:%d", desc.width, desc.height);
-        display_rect.width = (float) desc.width;
-        display_rect.height = (float) desc.height;
-
-        clientBuffer = eglGetNativeClientBufferANDROID(buffer);
-        if (!clientBuffer) {
-            eglCheckError(__LINE__);
-            loge("Failed to obtain EGLClientBuffer from AHardwareBuffer");
-        }
-        image = clientBuffer ? eglCreateImageKHR(global_egl_display, EGL_NO_CONTEXT,
-                                                 EGL_NATIVE_BUFFER_ANDROID, clientBuffer,
-                                                 imageAttributes) : NULL;
-        if (image != NULL) {
-            glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
-            flip = desc.format != AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
-        } else {
-            if (clientBuffer) {
-                eglCheckError(__LINE__);
-                loge("Binding AHardwareBuffer to an EGLImage failed.");
-            }
-
-            display_rect.width = 1;
-            display_rect.height = 1;
-            uint32_t data = {0};
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &data);
-            checkGlError();
-        }
-        checkGlError();
-    } else {
-        display_rect.width = 1;
-        display_rect.height = 1;
-        uint32_t data = {0};
-        loge("There is no AHardwareBuffer, nothing to be bound.");
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &data);
-        checkGlError();
-    }
-    logd("renderer_set_buffer 2");
-
-    renderer_redraw(env, flip, false);
-
-    logd("renderer_set_buffer %p %d %d", buffer, desc.width, desc.height);
+    (void)env;
+    (void)buf;
+    /* The X root window stays a normal locked AHardwareBuffer for software
+     * drawing; every visible window has its own ASurfaceControl instead. */
 }
 
-
 void renderer_set_window_init(JNIEnv *env, AHardwareBuffer *new_buffer) {
-    if (!g_texture_program) {
-        g_texture_program = create_program(vertex_shader, fragment_shader);
-        if (!g_texture_program) {
-            logd("Xlorie: GLESv2: Unable to create shader program.\n");
-            eglCheckError(__LINE__);
-            return;
-        }
-        g_texture_program_bgra = create_program(vertex_shader, fragment_shader_bgra);
-        if (!g_texture_program_bgra) {
-            logd("Xlorie: GLESv2: Unable to create bgra shader program.\n");
-            eglCheckError(__LINE__);
-            return;
-        }
-        gv_pos = (GLuint) glGetAttribLocation(g_texture_program, "position");
-        checkGlError();
-        gv_coords = (GLuint) glGetAttribLocation(g_texture_program, "texCoords");
-        checkGlError();
-        gv_pos_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "position");
-        checkGlError();
-        gv_coords_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "texCoords");
-        checkGlError();
-        // 带 alpha 的两个版本（ARGB32 窗口用）
-        g_texture_program_alpha = create_program(vertex_shader, fragment_shader_alpha);
-        g_texture_program_alpha_bgra = create_program(vertex_shader, fragment_shader_alpha_bgra);
-        if (g_texture_program_alpha) {
-            gv_pos_alpha = (GLuint) glGetAttribLocation(g_texture_program_alpha, "position");
-            gv_coords_alpha = (GLuint) glGetAttribLocation(g_texture_program_alpha, "texCoords");
-        }
-        if (g_texture_program_alpha_bgra) {
-            gv_pos_alpha_bgra = (GLuint) glGetAttribLocation(g_texture_program_alpha_bgra, "position");
-            gv_coords_alpha_bgra = (GLuint) glGetAttribLocation(g_texture_program_alpha_bgra, "texCoords");
-        }
-        glActiveTexture(GL_TEXTURE0);
-        checkGlError();
-        glGenTextures(1, &display_rect.id);
-        checkGlError();
-        glGenTextures(1, &cursor.id);
-        checkGlError();
-    }
-    eglSwapInterval(global_egl_display, 0);
-    if (!new_buffer) {
-        glClearColor(0.f, 0.f, 0.f, 0.0f);
-        checkGlError();
-        glClear(GL_COLOR_BUFFER_BIT);
-        checkGlError();
-    } else renderer_set_buffer(env, new_buffer);
+    (void)env;
+    (void)new_buffer;
 }
 
 void renderer_set_window_each(JNIEnv *env, SurfaceRes *res, AHardwareBuffer *new_buffer) {
-//    logd("renderer_set_window_each 1")
-    logd("set_window_each win:%x at %.0f,%.0f size %.0fx%.0f surface:%p", res->window,
-         res->offset_x, res->offset_y, res->width, res->height, res->surface);
-    bool isWidget = false;
-    WindAttribute *attr = NULL;
+    (void)new_buffer;
+    if (!res) {
+        return;
+    }
+    logd("set_window_each win:%x at %.0f,%.0f size %.0fx%.0f surface:%p",
+         res->window, res->offset_x, res->offset_y, res->width, res->height, res->surface);
+
+    WindAttribute *attr = _surface_find_window(sfWraper, res->window);
     Widget *widget = NULL;
-    if(_surface_count_window(sfWraper, res->window)){
-//        logd("set window attr")
-        attr = _surface_find_window(sfWraper, res->window);
-        if (!attr) {
-            return;
+    if (!attr)
+        widget = _surface_find_widget(sfWraper, res->window);
+    if (!attr && !widget) {
+        logd("set_window_each: %x not in attrs/widgets, ignore", res->window);
+        return;
+    }
+
+    int unbind = (res->surface == NULL || res->width <= 0 || res->height <= 0 ||
+                  res->width == -1 || res->height == -1);
+    Output *out = output_find(res->window);
+    if (unbind) {
+        if (out) {
+            output_reset_resources(out);
+            if (attr)
+                output_reset_children(attr->window);
         }
-        if (!res->surface) {
-            // 解绑：销毁 EGLSurface 并标记丢弃，保留 attr 以便窗口重新映射
-            if (attr->sfc != EGL_NO_SURFACE) {
-                eglDestroySurface(global_egl_display, attr->sfc);
-                attr->sfc = EGL_NO_SURFACE;
-            }
+        if (attr) {
             attr->discard = 1;
-            return;
+            attr->dirty = 1;
+            attr->dri_dirty = 0;
+            if (attr->dri_fd >= 0) {
+                close(attr->dri_fd);
+                attr->dri_fd = -1;
+            }
+            attr->dri_pWin = NULL;
+            attr->dri_width = attr->dri_height = 0;
+        } else if (widget) {
+            widget->discard = 1;
+            widget->dirty = 1;
         }
+        return;
+    }
+
+    if (attr) {
         attr->status = 6;
         attr->discard = 0;
         attr->offset_x = res->offset_x;
         attr->offset_y = res->offset_y;
         attr->width = res->width;
         attr->height = res->height;
-        attr->pWin = (WindowPtr) res->pWin;
+        if (res->pWin) {
+            /* res->pWin travels through the async Java surface pipeline and
+             * may name a WindowRec a DestroyWindow already freed (which clears
+             * attr->pWin). Re-resolve by XID before publishing it back. */
+            WindowPtr pWin = (WindowPtr)res->pWin;
+            if (dixLookupWindow(&pWin, res->window, serverClient, DixGetAttrAccess) == Success)
+                attr->pWin = pWin;
+        }
         attr->index = res->id;
         attr->window = res->window;
-    } else if(_surface_count_widget(sfWraper, res->window)){
-//        logd("set widget attr")
-        isWidget = true;
-        widget = _surface_find_widget(sfWraper, res->window);
-        if (!widget) {
-            return;
-        }
-        if (!res->surface) {
-            if (widget->sfc != EGL_NO_SURFACE) {
-                eglDestroySurface(global_egl_display, widget->sfc);
-                widget->sfc = EGL_NO_SURFACE;
-            }
-            widget->discard = 1;
-            return;
-        }
+        attr->dirty = 1;
+        attr->dri_dirty = 1;
+    } else if (widget) {
         widget->offset_x = res->offset_x;
         widget->offset_y = res->offset_y;
         widget->width = res->width;
         widget->height = res->height;
         widget->window = res->window;
-    } else {
-        logd("set_window_each: %x not in attrs/widgets, ignore", res->window);
-        return;
-    }
-
-    jobject new_surface = res->surface;
-    EGLNativeWindowType window = new_surface ? ANativeWindow_fromSurface(env, new_surface) : NULL;
-    int width = window ? ANativeWindow_getWidth(window) : 0;
-    int height = window ? ANativeWindow_getHeight(window) : 0;
-    loge("key_process window:%p width:%d height:%d index:%d p:%x surface:%p new_surface:%p",
-         window, width, height, res->id, res->pWin, res->surface, new_surface);
-    EGLSurface sfc = isWidget ? widget->sfc : attr->sfc;
-//    _surface_log_traversal_window(sfWraper);
-    if (sfc != EGL_NO_SURFACE) {
-        if (eglMakeCurrent(global_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) !=
-            EGL_TRUE) {
-            logd("Xlorie: eglMakeCurrent (EGL_NO_SURFACE) failed.\n");
-            eglCheckError(__LINE__);
-            ANativeWindow_release(window);
-            return;
-        }
-        if (eglDestroySurface(global_egl_display, sfc) != EGL_TRUE) {
-            logd("Xlorie: eglDestoySurface failed.\n");
-            eglCheckError(__LINE__);
-            ANativeWindow_release(window);
-            // 旧 surface 已不可用，避免后续拿悬空 EGLSurface 渲染
-            if (isWidget) {
-                widget->sfc = EGL_NO_SURFACE;
-                widget->discard = 1;
-            } else {
-                attr->sfc = EGL_NO_SURFACE;
-                attr->discard = 1;
-            }
-            return;
-        }
-    }
-    sfc = EGL_NO_SURFACE;
-    // 先清空旧 EGLSurface 引用，任何后续失败路径都不会留下已销毁的 surface
-    if (isWidget) {
-        widget->sfc = EGL_NO_SURFACE;
-    } else {
-        attr->sfc = EGL_NO_SURFACE;
-    }
-    if (window && (width <= 0 || height <= 0)) {
-        logd("Xlorie: We've got invalid surface. Probably it became invalid before we started working with it.\n");
-        ANativeWindow_release(window);
-        window = NULL;
-        if (new_surface) {
-            (*env)->CallVoidMethod(env, new_surface, Surface_release);
-            (*env)->CallVoidMethod(env, new_surface, Surface_destroy);
-            // global ref 由 lorieChangeWindow 统一释放，这里不能 DeleteGlobalRef，否则 double free
-            new_surface = NULL;
-        }
-    }
-    if (!window) {
-        if (isWidget) {
-            widget->discard = 1;
-        } else {
-            attr->discard = 1;
-        }
-        return;
-    }
-    sfc = eglCreateWindowSurface(global_egl_display, global_config, window, NULL);
-    if (sfc == EGL_NO_SURFACE) {
-        logd("Xlorie: eglCreateWindowSurface failed.\n");
-        eglCheckError(__LINE__);
-        ANativeWindow_release(window);
-        if (isWidget) {
-            widget->discard = 1;
-        } else {
-            attr->discard = 1;
-        }
-        return;
-    }
-    ANativeWindow_release(window);
-
-    if (eglMakeCurrent(global_egl_display, sfc, sfc, global_ctx) != EGL_TRUE) {
-        logd("Xlorie: eglMakeCurrent failed.\n");
-        eglCheckError(__LINE__);
-        eglDestroySurface(global_egl_display, sfc);
-        if (isWidget) {
-            widget->discard = 1;
-        } else {
-            attr->discard = 1;
-        }
-        return;
-    }
-    if(isWidget){
-        widget->sfc = sfc;
         widget->discard = 0;
-    } else {
-        attr->sfc = sfc;
+        widget->dirty = 1;
+    }
+
+    out = output_get(res->window);
+    if (!out)
+        return;
+    if (widget) {
+        out->is_widget = 1;
+        out->inbounds = widget->inbounds ? 1 : 0;
+        out->parent = widget->task_to;
+    }
+
+    ANativeWindow *anw = ANativeWindow_fromSurface(env, res->surface);
+    if (!anw) {
+        logd("set_window_each: ANativeWindow_fromSurface failed win:%x", res->window);
+        if (attr)
+            attr->discard = 1;
+        else if (widget)
+            widget->discard = 1;
+        return;
+    }
+    int sw = ANativeWindow_getWidth(anw);
+    int sh = ANativeWindow_getHeight(anw);
+
+    /* Claim nudges, rebinds and duplicate windowChanged calls pass the same
+     * SurfaceHolder Surface again. Tearing down and recreating fde-window /
+     * fde-dri on every one of those calls churned SurfaceFlinger layers (and
+     * old SF leaves released child layers behind until the parent dies).
+     * Keep the existing layer tree when the parent Surface is unchanged; the
+     * dirty flags below still refresh geometry and contents. */
+    if (attr && out->sc && out->root_sc && out->parent_anw == anw) {
+        out->width = sw > 0 ? sw : (int)res->width;
+        out->height = sh > 0 ? sh : (int)res->height;
+        out->base_dirty = 1;
+        out->dri_dirty = 1;
         attr->discard = 0;
-        // 新 Surface 需要重新上传一次内容，避免内容未变化时跳过上传导致黑屏
         attr->dirty = 1;
-    }
-    // 关闭 vsync 阻塞，帧同步交给 renderer_redraw 的 fence 控制
-    eglSwapInterval(global_egl_display, 0);
-//    logd("renderer_set_window_each begin4 %p %d %d  sfc:%p", window, width, height, sfc);
-    if (!g_texture_program) {
-        g_texture_program = create_program(vertex_shader, fragment_shader);
-        if (!g_texture_program) {
-            logd("Xlorie: GLESv2: Unable to create shader program.\n");
-            eglCheckError(__LINE__);
-            return;
-        }
-        g_texture_program_bgra = create_program(vertex_shader, fragment_shader_bgra);
-        if (!g_texture_program_bgra) {
-            logd("Xlorie: GLESv2: Unable to create bgra shader program.\n");
-            eglCheckError(__LINE__);
-            return;
-        }
-        gv_pos = (GLuint) glGetAttribLocation(g_texture_program, "position");
-        checkGlError();
-        gv_coords = (GLuint) glGetAttribLocation(g_texture_program, "texCoords");
-        checkGlError();
-        gv_pos_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "position");
-        checkGlError();
-        gv_coords_bgra = (GLuint) glGetAttribLocation(g_texture_program_bgra, "texCoords");
-        checkGlError();
-        g_texture_program_alpha = create_program(vertex_shader, fragment_shader_alpha);
-        g_texture_program_alpha_bgra = create_program(vertex_shader, fragment_shader_alpha_bgra);
-        if (g_texture_program_alpha) {
-            gv_pos_alpha = (GLuint) glGetAttribLocation(g_texture_program_alpha, "position");
-            gv_coords_alpha = (GLuint) glGetAttribLocation(g_texture_program_alpha, "texCoords");
-        }
-        if (g_texture_program_alpha_bgra) {
-            gv_pos_alpha_bgra = (GLuint) glGetAttribLocation(g_texture_program_alpha_bgra, "position");
-            gv_coords_alpha_bgra = (GLuint) glGetAttribLocation(g_texture_program_alpha_bgra, "texCoords");
-        }
-        checkGlError();
-    }
-    glActiveTexture(GL_TEXTURE0);
-    checkGlError();
-    if(widget){
-        if (!widget->texture_id) {
-            glGenTextures(1, &widget->texture_id);
-            checkGlError();
-        }
-    } else {
-        if (!attr->texture_id) {
-            glGenTextures(1, &attr->texture_id);
-            checkGlError();
-        }
-    }
-    if (!cursor.id) {
-        glGenTextures(1, &cursor.id);
-        checkGlError();
-    }
-}
-
-
-void renderer_update_root(int w, int h, void *data, uint8_t flip) {
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT || !w || !h) {
+        attr->dri_dirty = 1;
+        ANativeWindow_release(anw);
         return;
     }
-    logd("renderer_update_root w:%d h:%d data:%p flip:%d display.width=%f display.height:%f",
-         w, h, data, flip, display_rect.width, display_rect.height );
-    if (display_rect.width != (float) w || display_rect.height != (float) h) {
-        display_rect.width = (float) w;
-        display_rect.height = (float) h;
-        glBindTexture(GL_TEXTURE_2D, display_rect.id);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        checkGlError();
-        glTexImage2D(GL_TEXTURE_2D, 0, flip ? GL_RGBA : GL_BGRA_EXT, w, h, 0,
-                     flip ? GL_RGBA : GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
-        checkGlError();
-    } else {
-        glBindTexture(GL_TEXTURE_2D, display_rect.id);
-        checkGlError();
-        {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, flip ? GL_RGBA : GL_BGRA_EXT,
-                        GL_UNSIGNED_BYTE, data);
-        }
-        checkGlError();
-    }
-    logd("renderer_update_root w:%d h:%d data:%p flip:%d display.width=%f display.height:%f",
-         w, h, data, flip, display_rect.width, display_rect.height);
 
-}
+    output_reset_resources(out);
+    if (attr)
+        output_reset_children(attr->window);
 
-void renderer_update_texture(int x, int y, int w, int h, void *data, uint8_t flip, Window window,
-                             GLuint texture_id) {
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT || !w || !h ) {
+    ASurfaceControl *sc = ASurfaceControl_createFromWindow(anw, widget ? "fde-widget" : "fde-window");
+    if (!sc) {
+        ANativeWindow_release(anw);
+        loge("set_window_each: ASurfaceControl_createFromWindow failed win:%x", res->window);
+        if (attr)
+            attr->discard = 1;
+        else if (widget)
+            widget->discard = 1;
         return;
     }
-    WindAttribute *attr = (WindAttribute *) _surface_find_window(sfWraper, window);
-    // 窗口可能在重绘循环里被销毁，这里必须判空（原来直接解引用，会崩）
-    if (!attr) {
-        return;
-    }
-    if(attr->width != w || attr->height != h){
-        logw("may avoid flick do not update texture")
-//        return;
-    }
-//    logd("width:%d|%.0f height:%d|%.0f", w, attr->width, h, attr->height)
-    attr->offset_x = (float) x;
-    attr->offset_y = (float) y;
-    attr->width = (float) w;
-    attr->height = (float) h;
-    if (texture_id != 0) {
-        attr->texture_id = texture_id;
-    } else {
-        if (!attr->texture_id) {
-            glGenTextures(1, &attr->texture_id);
-            checkGlError();
-        }
-        glBindTexture(GL_TEXTURE_2D, attr->texture_id);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        checkGlError();
-        glTexImage2D(GL_TEXTURE_2D, 0, flip ? GL_RGBA : GL_BGRA_EXT, w, h, 0,
-                     flip ? GL_RGBA : GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
-        checkGlError();
+    out->sc = sc;
+    out->root_sc = 1;
+    out->parent_anw = anw; /* keep the ref until this binding is torn down */
+    out->width = sw > 0 ? sw : (int)res->width;
+    out->height = sh > 0 ? sh : (int)res->height;
+    out->base_dirty = 1;
+    out->dri_dirty = 1;
+    if (attr) {
+        attr->discard = 0;
+        attr->dirty = 1;
+    } else if (widget) {
+        widget->discard = 0;
+        widget->dirty = 1;
     }
 }
-
-void renderer_update_widget_texture(int x, int y, int w, int h, void *data, uint8_t flip, void *window, GLuint texture_id) {
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT || !w || !h) {
-        return;
-    }
-    Widget *widget = (Widget *) window;
-    if(!widget){
-        return;
-    }
-    logd("renderer_update_widget_texture x:%d y:%d w:%d h:%d window:%x tid:%d", x, y, w, h, widget->window,
-        widget->texture_id);
-    widget->offset_x = (float) x;
-    widget->offset_y = (float) y;
-    widget->width = (float) w;
-    widget->height = (float) h;
-    if (texture_id != 0) {
-        widget->texture_id = texture_id;
-    } else {
-        if (!widget->texture_id) {
-            glGenTextures(1, &widget->texture_id);
-            checkGlError();
-        }
-        glBindTexture(GL_TEXTURE_2D, widget->texture_id);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        checkGlError();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        checkGlError();
-        glTexImage2D(GL_TEXTURE_2D, 0, flip ? GL_RGBA : GL_BGRA_EXT, w, h, 0,
-                     flip ? GL_RGBA : GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
-        checkGlError();
-    }
-}
-
-GLuint renderer_gen_bind_texture(int x, int y, int w, int h, void *data, uint8_t flip) {
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT || !w || !h) {
-        return 0;
-    }
-    GLuint id;
-    glGenTextures(1, &id);
-    checkGlError();
-    glBindTexture(GL_TEXTURE_2D, id);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    checkGlError();
-    glTexImage2D(GL_TEXTURE_2D, 0, flip ? GL_RGBA : GL_BGRA_EXT, w, h, 0,
-                 flip ? GL_RGBA : GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
-    checkGlError();
-    return id;
-}
-
-void renderer_update_cursor(int w, int h, int xhot, int yhot, void *data) {
-    logd("Xlorie: updating cursor w:%d  h:%d xhot:%d yhot:%d \n", w, h, xhot, yhot);
-    cursor.width = (float) w;
-    cursor.height = (float) h;
-    cursor.xhot = (float) xhot;
-    cursor.yhot = (float) yhot;
-    cursor.x = 0;
-    cursor.y = 0;
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT || !cursor.width || !cursor.height)
-        return;
-
-    glBindTexture(GL_TEXTURE_2D, cursor.id);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    checkGlError();
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    checkGlError();
-
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-    checkGlError();
-}
-
-void renderer_set_cursor_coordinates(int x, int y) {
-//    logd("set_cursor x:%d, y :%d", x , y);
-    cursor.x = (float) x;
-    cursor.y = (float) y;
-}
-
-static void draw(GLuint id, float x0, float y0, float x1, float y1, uint8_t flip);
-static void draw_alpha(GLuint id, float x0, float y0, float x1, float y1, uint8_t flip);
-
-/* 相对窗口左上角的像素矩形 → GL 的 NDC 四边形。
- * DRI 层和 inbounds widget 用的是同一套换算，以前各写一遍，
- * 以后调 viewport/坐标系只要改这里。rel_* 是相对窗口原点的坐标。 */
-typedef struct {
-    float x0, y0, x1, y1;
-} GlQuad;
-
-static GlQuad quad_for_rect(float rel_x, float rel_y, float w, float h,
-                            float win_w, float win_h) {
-    GlQuad q;
-    q.x0 = rel_x * 2.0f / win_w - 1.0f;
-    q.y0 = rel_y * 2.0f / win_h - 1.0f;
-    q.x1 = q.x0 + w / win_w * 2.0f;
-    q.y1 = q.y0 + h / win_h * 2.0f;
-    return q;
-}
-
-static bool draw_cursor_1(int index, Window window);
-
-
-float ia = 0;
-long totel = 0;
-long count =0;
 
 int renderer_should_redraw(void) {
     return TRUE;
 }
 
-int renderer_redraw(JNIEnv *env, uint8_t flip, bool empty) {
-    if (g_last_fence != EGL_NO_SYNC_KHR) {
-        // 带超时等待上一帧，避免 GPU 卡顿时 EGL_FOREVER 阻塞整个 X server 主线程
-        EGLint wait_result = eglClientWaitSyncKHR(global_egl_display, g_last_fence, 0,
-                                                  8 * 1000 * 1000 /* 8ms */);
-        if (wait_result != EGL_CONDITION_SATISFIED_KHR) {
-            logw("renderer_redraw: wait last frame fence result:%d, continue", wait_result);
+int renderer_has_pending(void) {
+    if (!sfWraper)
+        return 0;
+    int size = 0;
+    WindAttribute *attrs = _surface_all_window(sfWraper, &size);
+    int pending = 0;
+    for (int i = 0; i < size && !pending; i++) {
+        WindAttribute *attr = _surface_find_window(sfWraper, attrs[i].window);
+        if (!attr || attr->discard)
+            continue;
+        Output *out = output_find(attr->window);
+        int parent_ready = out && out->sc;
+        if (parent_ready && (attr->dirty || attr->dri_dirty)) {
+            pending = 1;
+            break;
         }
-        eglDestroySyncKHR(global_egl_display, g_last_fence);
-        g_last_fence = EGL_NO_SYNC_KHR;
-    }
-//    _surface_log_traversal_window(sfWraper);
-    int size, i  =0 ;
-    WindAttribute * attrs = _surface_all_window(sfWraper, &size);
-//    logd("renderer_redraw begin size = %d empty = %d -------------------------------------------------------------------------------------------", size, empty);
-    while (i < size ) {
-        renderer_redraw_traversal_1(env, flip, attrs[i].index, attrs[i].window, empty);
-        i++;
-    }
-    renderedFrames++;
-    glFlush();
-    g_last_fence = eglCreateSyncKHR(global_egl_display, EGL_SYNC_FENCE_KHR, NULL);
-    free(attrs);
-    return TRUE;
-}
-
-int renderer_redraw_traversal_1(JNIEnv *env, uint8_t flip, int index, Window window, bool empty) {
-    int err = EGL_SUCCESS;
-    EGLSurface eglSurface = NULL;
-    int id = 0, dri_id = 0;
-    float width = 0, height = 0;
-    WindAttribute *attr = _surface_find_window(sfWraper, window);
-    if (!attr || window == 0) {
-        return FALSE;
-    }
-    if (attr->discard) {
-        return FALSE;
-    }
-    eglSurface = attr->sfc;
-    if (!eglSurface) {
-        logd("renderer_redraw_traversal_1 bad egl ");
-        return FALSE;
-    }
-    if (eglSurface == EGL_NO_SURFACE) {
-        logd("EGL_NO_SURFACE ");
-        return FALSE;
-    }
-    android_update_texture(window);
-    id = attr->texture_id;
-    dri_id = attr->dri_texture_id;
-    width = attr->width;
-    height = attr->height;
-    if (eglMakeCurrent(global_egl_display, eglSurface, eglSurface, global_ctx) != EGL_TRUE) {
-        EGLint err = eglGetError();
-        logd("Xlorie: eglMakeCurrent failed. window:%lx err:%x", window, err);
-        if (err == EGL_BAD_NATIVE_WINDOW || err == EGL_BAD_SURFACE) {
-            // Surface 已失效：解绑上下文，销毁 EGLSurface 并清空引用、标记 discard，
-            // 避免每帧重复 eglMakeCurrent 失败刷错误；等宿主重新创建 Surface 后再绑定渲染
-            eglMakeCurrent(global_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, global_ctx);
-            if (attr->sfc != EGL_NO_SURFACE) {
-                eglDestroySurface(global_egl_display, attr->sfc);
-                attr->sfc = EGL_NO_SURFACE;
-            }
-            attr->discard = 1;
-            return FALSE;
-        }
-    }
-
-    if(width == 0 || height == 0){
-        return FALSE;
-    }
-
-    /* viewport 用 EGL surface 的真实尺寸。
-       attr->width/height 来自 Java 侧的 WindowAttribute，可能比实际 Surface 晚一帧
-       （退出全屏现场：attr 763 / surface 759），用大了会让内容按错误比例铺满、
-       底部被裁掉。查询失败时退回 attr 的值。 */
-    {
-        EGLint surface_w = 0;
-        EGLint surface_h = 0;
-        if (eglQuerySurface(global_egl_display, eglSurface, EGL_WIDTH, &surface_w) == EGL_TRUE
-            && eglQuerySurface(global_egl_display, eglSurface, EGL_HEIGHT, &surface_h) == EGL_TRUE
-            && surface_w > 0 && surface_h > 0
-            && ((float) surface_w != width || (float) surface_h != height))
-        {
-            logd("renderer_redraw_traversal_1 use surface size %dx%d (attr %.0fx%.0f) window:%lx",
-                 surface_w, surface_h, width, height, window);
-            width = (float) surface_w;
-            height = (float) surface_h;
-        }
-    }
-
-    if (!id) {
-        logd("renderer_redraw_traversal_1 id:%d ", id)
-        return FALSE;
-    }
-
-    checkGlError();
-    glViewport(0, 0, width, height);
-    draw(id, -1.f, -1.f, 1.f, 1.f, flip);
-
-    if (dri_id && attr->dri_pWin) {
-        WindowPtr dri_pWin = attr->dri_pWin;
-
-        /* DRI 层是"在窗口内容里再画一块硬件缓冲"：位置 = 窗口内偏移 + DRI 偏移。
-         * 高度用 glViewport 前的窗口坐标系换算成 NDC，交给 draw()。 */
-        float x = attr->dri_x + attr->offset_x;
-        float y = attr->dri_y + attr->offset_y;
-        GlQuad quad = quad_for_rect(x - attr->offset_x, y - attr->offset_y,
-                                    dri_pWin->drawable.width, dri_pWin->drawable.height,
-                                    width, height);
-        draw(dri_id, quad.x0, quad.y0, quad.x1, quad.y1, flip);
-    }
-
-    glViewport(0, 0, width, height);
-    if (attr->widget_size > 0) {
-        for (int i = 0; i < attr->widget_size; i++) {
-            Widget widget = attr->widgets[i];
-            if ((int) widget.texture_id <= 0 || !widget.window || !widget.pWin
-                || !widget.inbounds || !widget.width || !widget.height
-                || !widget.pWin->realized) {
+        for (int j = 0; j < attr->widget_size; j++) {
+            Widget *w = &attr->widgets[j];
+            if (!w->window || w->discard || !w->dirty)
                 continue;
-            }
-            android_update_widget_texture(&widget);
-            GlQuad quad = quad_for_rect(widget.offset_x - attr->offset_x,
-                                        widget.offset_y - attr->offset_y,
-                                        widget.width, widget.height,
-                                        width, height);
-            if (widget.has_alpha) {
-                // ARGB32 子窗口：透明区域透出父窗口的内容，而不是画成黑底
-                draw_alpha(widget.texture_id, quad.x0, quad.y0, quad.x1, quad.y1, flip);
+            if (w->inbounds) {
+                if (parent_ready) {
+                    pending = 1;
+                    break;
+                }
             } else {
-                draw(widget.texture_id, quad.x0, quad.y0, quad.x1, quad.y1, flip);
+                Output *wo = output_find(w->window);
+                if (wo && wo->sc) {
+                    pending = 1;
+                    break;
+                }
             }
         }
     }
-//    }
-//    bool drawn = draw_cursor_1(index, window);
-    if (eglSwapBuffers(global_egl_display, eglSurface) != EGL_TRUE) {
-        err = eglGetError();
-        loge("Xlorie: eglSwapBuffers failed win:%x err:%d(%s)", window, err, eglErrorLabel(err));
-        if (err == EGL_BAD_NATIVE_WINDOW || err == EGL_BAD_SURFACE) {
-            logd("We've got %s so window is to be destroyed. "
-                 "Native window disconnected/abandoned, probably activity is destroyed or in background",
-                 eglErrorLabel(err));
-//            renderer_clear_window(env, index);
-//            renderer_set_window(env, NULL, NULL);
-//            return FALSE;
-        }
-        return FALSE;
+    free(attrs);
+    for (Output *o = g_outputs; o && !pending; o = o->next) {
+        if (o->sc && (o->base_dirty || o->dri_dirty))
+            pending = 1;
     }
-//    if(!empty){
-    if(attr->widget_size > 0){
-        for(int i = 0 ; i < attr->widget_size ; i ++){
-            Widget widget = attr->widgets[i];
-            if(widget.inbounds){
-                continue;
-            }
-            if((int)widget.texture_id <= 0 || !widget.window || !widget.pWin
-               || !widget.width || !widget.height){
-                continue;
-            }
-            android_update_widget_texture(&widget);
-            renderer_redraw_traversal_inner(env, flip, 0, widget);
-        }
-    }
-//    }
-    return Success;
+    return pending;
 }
 
-maybe_unused int renderer_redraw_traversal_inner(JNIEnv* env, uint8_t flip, int index, Widget widget){
-    int err = EGL_SUCCESS;
-    EGLSurface eglSurface = widget.sfc;
-    int id = widget.texture_id;
-    float width = widget.width;
-    float height = widget.height;
-    logd("renderer_redraw_traversal_inner widget window:%x w:%.0f h:%.0f tid:%d ", widget.window, widget.width , widget.height,
-         widget.texture_id);
+void renderer_schedule_redraw(void) {
+    /* Pending state is derived from per-window dirty flags. */
+}
 
-    if (!eglSurface ) {
-        logd("renderer_redraw_traversal_1 bad egl ");
-        return FALSE;
-    }
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT ) {
-        logd("renderer_redraw_traversal_1 bad context ")
-        return FALSE;
-    }
-    if (!id) {
-        logd("renderer_redraw_traversal_1 id:%d ", id)
-        return FALSE;
-    }
-    glViewport(0, 0, width, height);
-    checkGlError();
-    if (eglMakeCurrent(global_egl_display, eglSurface, eglSurface, global_ctx) != EGL_TRUE) {
-        logd("Xlorie: eglMakeCurrent failed.\n");
-        eglCheckError(__LINE__);
-        return FALSE;
-    }
-    // 诊断：把"画多大"(viewport) 和 "Surface 实际多大" 打出来。
-    // 两者不一致时，多出来的那条就是屏幕上的黑边。
-    {
-        static long long last_log = 0;
-        long long now = (long long) time(NULL);
-        if (now != last_log) {
-            last_log = now;
-            EGLint sw = 0, sh = 0;
-            eglQuerySurface(global_egl_display, eglSurface, EGL_WIDTH, &sw);
-            eglQuerySurface(global_egl_display, eglSurface, EGL_HEIGHT, &sh);
-            logd("draw widget %x quad %.0fx%.0f surface %dx%d sfc:%p",
-                 widget.window, width, height, sw, sh, eglSurface);
+int renderer_redraw(JNIEnv *env, uint8_t flip, bool empty) {
+    (void)env;
+    (void)flip;
+    (void)empty;
+    if (!sfWraper)
+        return TRUE;
+    g_redrawing = 1;
+
+    int size = 0;
+    WindAttribute *attrs = _surface_all_window(sfWraper, &size);
+    for (int i = 0; i < size; i++) {
+        WindAttribute *attr = _surface_find_window(sfWraper, attrs[i].window);
+        if (!attr)
+            continue;
+        if (attr->discard) {
+            attr->dirty = 0;
+            attr->dri_dirty = 0;
+            continue;
+        }
+        Output *out = output_find(attr->window);
+        int base_needed = attr->dirty || (out && out->base_dirty);
+        int any_failed = 0;
+
+        if (out && out->sc && !attr->discard) {
+            if (base_needed) {
+                if (update_base(out, attr))
+                    out->base_dirty = 0;
+                else
+                    any_failed = 1;
+            }
+            if (attr->dri_dirty || out->dri_dirty) {
+                if (update_dri(out, attr)) {
+                    attr->dri_dirty = 0;
+                    out->dri_dirty = 0;
+                } else {
+                    any_failed = 1;
+                }
+            }
+        } else if (attr->dri_dirty && !attr->discard && out && !out->sc) {
+            any_failed = 1;
+        }
+
+        for (int j = 0; j < attr->widget_size; j++) {
+            Widget *w = &attr->widgets[j];
+            if (!w->window || !w->pWin || w->discard || w->width <= 0 || w->height <= 0)
+                continue;
+            Output *wout = output_find(w->window);
+            if (!wout) {
+                if (!w->inbounds)
+                    continue;
+                wout = output_get(w->window);
+                if (!wout)
+                    continue;
+            }
+            if (!wout->sc && !ensure_widget_output(out, attr, w, j)) {
+                w->dirty = 1;
+                if (w->inbounds && out && out->sc && base_needed)
+                    any_failed = 1;
+                continue;
+            }
+            if (!(base_needed || w->dirty || wout->base_dirty))
+                continue;
+            if (update_widget(wout, attr, out, w, j)) {
+                w->dirty = 0;
+                wout->base_dirty = 0;
+            } else {
+                w->dirty = 1;
+                if (w->inbounds && out && out->sc)
+                    any_failed = 1;
+            }
+        }
+
+        if (!any_failed) {
+            if (base_needed)
+                attr->dirty = 0;
+        } else {
+            attr->dirty = 1;
         }
     }
-    draw(id, -1.f, -1.f, 1.f, 1.f, flip);
-//    draw_cursor_1(index, window);
-    if (eglSwapBuffers(global_egl_display, eglSurface) != EGL_TRUE) {
-        err = eglGetError();
-        eglCheckError(__LINE__);
-        if (err == EGL_BAD_NATIVE_WINDOW || err == EGL_BAD_SURFACE) {
-            logd("We've got %s so window is to be destroyed. "
-                 "Native window disconnected/abandoned, probably activity is destroyed or in background",
-                 eglErrorLabel(err));
-            return FALSE;
-        }
-    }
+    free(attrs);
+    g_redrawing = 0;
     return TRUE;
+}
+
+void renderer_update_root(int w, int h, void *data, uint8_t flip) {
+    (void)w; (void)h; (void)data; (void)flip;
+}
+
+void renderer_update_texture(int x, int y, int w, int h, void *data, uint8_t flip, Window window,
+                             GLuint texture_id, uint32_t pitch) {
+    (void)x; (void)y; (void)w; (void)h; (void)data; (void)flip; (void)window;
+    (void)texture_id; (void)pitch;
+}
+
+void renderer_update_widget_texture(int x, int y, int w, int h, void *data, uint8_t flip,
+                                    void *window, GLuint texture_id, uint32_t pitch) {
+    (void)x; (void)y; (void)w; (void)h; (void)data; (void)flip; (void)window;
+    (void)texture_id; (void)pitch;
+}
+
+GLuint renderer_gen_bind_texture(int x, int y, int w, int h, void *data, uint8_t flip, uint32_t pitch) {
+    (void)x; (void)y; (void)w; (void)h; (void)data; (void)flip; (void)pitch;
+    return 1; /* non-zero placeholder: textures are not used by this renderer */
+}
+
+void renderer_update_cursor(int w, int h, int xhot, int yhot, void *data) {
+    (void)w; (void)h; (void)xhot; (void)yhot; (void)data;
+}
+
+void renderer_set_cursor_coordinates(int x, int y) {
+    (void)x; (void)y;
 }
 
 void renderer_print_fps(float millis) {
-//    if (renderedFrames)
-//        logd("%d frames in %.1f seconds = %.1f FPS",
-//             renderedFrames, millis / 1000, (float) renderedFrames * 1000 / millis);
-    renderedFrames = 0;
+    (void)millis;
 }
 
-static GLuint load_shader(GLenum shaderType, const char *pSource) {
-    GLint compiled = 0;
-    GLuint shader = glCreateShader(shaderType);
-    checkGlError();
-    if (shader) {
-        glShaderSource(shader, 1, &pSource, NULL);
-        checkGlError();
-        glCompileShader(shader);
-        checkGlError();
-        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
-        checkGlError();
-        if (!compiled) {
-            GLint infoLen = 0;
-            glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &infoLen);
-            checkGlError();
-            if (infoLen) {
-                char *buf = (char *) malloc(infoLen);
-                if (buf) {
-                    glGetShaderInfoLog(shader, infoLen, NULL, buf);
-                    checkGlError();
-                    logd("Xlorie: Could not compile shader %d:\n%s\n", shaderType, buf);
-                    free(buf);
-                }
-                glDeleteShader(shader);
-                checkGlError();
-                shader = 0;
-            }
-        }
-    }
-    return shader;
+GLuint renderer_create_image(const int fd, CARD16 width, CARD16 height,
+                             const CARD32 *strides, const CARD32 *offsets, CARD8 depth,
+                             CARD8 bpp, CARD64 modifier) {
+    (void)fd; (void)width; (void)height; (void)strides; (void)offsets;
+    (void)depth; (void)bpp; (void)modifier;
+    return 0;
 }
 
-static GLuint create_program(const char *p_vertex_source, const char *p_fragment_source) {
-    GLuint program, vertexShader, pixelShader;
-    GLint linkStatus = GL_FALSE;
-    vertexShader = load_shader(GL_VERTEX_SHADER, p_vertex_source);
-    pixelShader = load_shader(GL_FRAGMENT_SHADER, p_fragment_source);
-    if (!pixelShader || !vertexShader) {
-        return 0;
-    }
-
-    program = glCreateProgram();
-    checkGlError();
-    if (program) {
-        glAttachShader(program, vertexShader);
-        checkGlError();
-        glAttachShader(program, pixelShader);
-        checkGlError();
-        glLinkProgram(program);
-        checkGlError();
-        glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
-        checkGlError();
-        if (linkStatus != GL_TRUE) {
-            GLint bufLength = 0;
-            glGetProgramiv(program, GL_INFO_LOG_LENGTH, &bufLength);
-            checkGlError();
-            if (bufLength) {
-                char *buf = (char *) malloc(bufLength);
-                if (buf) {
-                    glGetProgramInfoLog(program, bufLength, NULL, buf);
-                    checkGlError();
-                    logd("Xlorie: Could not link program:\n%s\n", buf);
-                    free(buf);
-                }
-            }
-            glDeleteProgram(program);
-            checkGlError();
-            program = 0;
-        }
-    }
-    return program;
-}
-
-static void draw(GLuint id, float x0, float y0, float x1, float y1, uint8_t flip) {
-    // logd(ERROR, "draw textureid:%d x0:%.0f y0:%.0f x1:%.0f y1:%.0f flip:%d", id, x0, y0, x1, y1, flip);
-    float coords[20] = {
-
-            x0, -y0, 0.f, 0.f, 0.f,
-            x1, -y0, 0.f, 1.f, 0.f,
-            x0, -y1, 0.f, 0.f, 1.f,
-            x1, -y1, 0.f, 1.f, 1.f,
-    };
-
-    GLuint p = flip ? gv_pos_bgra : gv_pos, c = flip ? gv_coords_bgra : gv_coords;
-
-    glActiveTexture(GL_TEXTURE0);
-    checkGlError();
-    glUseProgram(flip ? g_texture_program_bgra : g_texture_program);
-    checkGlError();
-    glBindTexture(GL_TEXTURE_2D, id);
-    checkGlError();
-
-    glVertexAttribPointer(p, 3, GL_FLOAT, GL_FALSE, 20, coords);
-    checkGlError();
-    glVertexAttribPointer(c, 2, GL_FLOAT, GL_FALSE, 20, &coords[3]);
-    checkGlError();
-    glEnableVertexAttribArray(p);
-    checkGlError();
-    glEnableVertexAttribArray(c);
-    checkGlError();
-//    logd("glDrawArraysInstancedNV 1")
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-//    glDrawArraysInstanced(GL_TRIANGLES, 0, 4, 1);
-//    logd("glDrawArraysInstancedNV 2")
-    checkGlError();
-//    GLfloat vVertices[] = {
-//            0.0f,  0.5f, 0.0f,
-//            -0.5f, -0.5f, 0.0f,
-//            0.5f, -0.5f, 0.0f,
-//    };
-//
-//
-//    glClear(GL_STENCIL_BUFFER_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-//    glClearColor(1.0, 1.0, 1.0, 1.0);
-//
-//    // Use the program object
-//    glUseProgram (g_texture_program);
-//
-//    // Load the vertex data
-//    glVertexAttribPointer (0, 3, GL_FLOAT, GL_FALSE, 0, vVertices );
-//    glEnableVertexAttribArray (0);
-//
-//    glDrawArrays (GL_TRIANGLES, 0, 3);
-//    glUseProgram (GL_NONE);
-}
-
-// 带 alpha 的绘制：ARGB32 窗口（XRender 语义是预乘 alpha）用它，
-// 透明像素会露出下面已经画好的内容（内嵌 widget 时就是父窗口）。
-static void draw_alpha(GLuint id, float x0, float y0, float x1, float y1, uint8_t flip) {
-    float coords[20] = {
-            x0, -y0, 0.f, 0.f, 0.f,
-            x1, -y0, 0.f, 1.f, 0.f,
-            x0, -y1, 0.f, 0.f, 1.f,
-            x1, -y1, 0.f, 1.f, 1.f,
-    };
-
-    GLuint program = flip ? g_texture_program_alpha_bgra : g_texture_program_alpha;
-    GLuint p = flip ? gv_pos_alpha_bgra : gv_pos_alpha;
-    GLuint c = flip ? gv_coords_alpha_bgra : gv_coords_alpha;
-    if (!program) {
-        // 着色器没建起来就退回不透明版本，宁可有黑底也别丢内容
-        draw(id, x0, y0, x1, y1, flip);
-        return;
-    }
-
-    glEnable(GL_BLEND);
-    // XRender 的 ARGB32 是预乘 alpha，所以源因子用 GL_ONE
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glActiveTexture(GL_TEXTURE0);
-    checkGlError();
-    glUseProgram(program);
-    checkGlError();
-    glBindTexture(GL_TEXTURE_2D, id);
-    checkGlError();
-    glVertexAttribPointer(p, 3, GL_FLOAT, GL_FALSE, 20, coords);
-    checkGlError();
-    glVertexAttribPointer(c, 2, GL_FLOAT, GL_FALSE, 20, &coords[3]);
-    checkGlError();
-    glEnableVertexAttribArray(p);
-    checkGlError();
-    glEnableVertexAttribArray(c);
-    checkGlError();
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    checkGlError();
-    glDisable(GL_BLEND);
-}
-
-maybe_unused static bool draw_cursor_1(int index, Window window) {
-    float x, y, w, h;
-
-
-    WindAttribute *attr = _surface_find_window(sfWraper, window);
-    if (attr) {
-        if (cursor.x < attr->offset_x || cursor.y < attr->offset_y)
-            return false;
-        if (cursor.x > attr->offset_x + attr->width || cursor.y > attr->offset_y + attr->height)
-            return false;
-    }
-
-    if (!cursor.width || !cursor.height)
-        return false;
-
-    float width = display_rect.width;
-    float height = display_rect.height;
-    float cursor_x = cursor.x;
-    float cursor_y = cursor.y;
-    float cursor_xhot = cursor.xhot;
-    float cursor_yhot = cursor.yhot;
-    logd("draw_cursor cursor_x:%.0f cursor_y:%.0f ", cursor_x, cursor_y);
-
-    if (attr) {
-        width = attr->width;
-        height = attr->height;
-        cursor_x -= attr->offset_x;
-        cursor_y -= attr->offset_y;
-    }
-    x = 2.f * (cursor_x - cursor_xhot) / width - 1.f;
-    y = 2.f * (cursor_y - cursor_yhot) / height - 1.f;
-    w = 2.f * cursor.width / width;
-    h = 2.f * cursor.height / height;
-
-//    logd("draw_cursor x:%.5f y:%.5f w:%.5f h:%.5f", x, y, x + w, y + h);
-    glEnable(GL_BLEND);
-    checkGlError();
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    checkGlError();
-    draw(cursor.id, x, y, x + w, y + h, false);
-    glDisable(GL_BLEND);
-    checkGlError();
-    return true;
-}
-
-maybe_unused GLuint renderer_create_image(const int fd, CARD16 width, CARD16 height,
-                                          const CARD32 *strides, const CARD32 *offsets, CARD8 depth,
-                                          CARD8 bpp, CARD64 modifier) {
-    if (global_ctx == EGL_NO_CONTEXT) {
-        logd("egl_no_context")
-    }
-    if (eglMakeCurrent(global_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, global_ctx) !=
-        EGL_TRUE) {
-        logd("Xlorie: eglMakeCurrent failed.\n");
-        eglCheckError(__LINE__);
-    }
-    logd("renderer_create_image fd:%d width:%ld height:%ld strides:%d offset:%d depth:%d bpp:%d modifier:0x%llx",
-         fd, width, height,
-         strides[0], offsets[0], depth, bpp, (unsigned long long) modifier)
-
-    EGLint drm_fourcc = DRM_FORMAT_XRGB8888;
-    if (depth == 32 && bpp == 32)
-        drm_fourcc = DRM_FORMAT_ARGB8888;
-
-    EGLint attrs_no_modifier[] = {
-            EGL_WIDTH, width,                        // 图像的宽度
-            EGL_HEIGHT, height,                      // 图像的高度
-            EGL_LINUX_DRM_FOURCC_EXT,
-            drm_fourcc,
-            EGL_DMA_BUF_PLANE0_FD_EXT, fd,    // DMA-BUF 文件描述符（平面 0）
-            EGL_DMA_BUF_PLANE0_OFFSET_EXT, offsets[0],
-            EGL_DMA_BUF_PLANE0_PITCH_EXT, strides[0], // 每行的字节数
-            EGL_NONE                                 // 结束标记
-    };
-
-    EGLint attrs_with_modifier[] = {
-            EGL_WIDTH, width,
-            EGL_HEIGHT, height,
-            EGL_LINUX_DRM_FOURCC_EXT,
-            drm_fourcc,
-            EGL_DMA_BUF_PLANE0_FD_EXT, fd,
-            EGL_DMA_BUF_PLANE0_OFFSET_EXT, offsets[0],
-            EGL_DMA_BUF_PLANE0_PITCH_EXT, strides[0],
-            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(modifier & 0xffffffff),
-            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(modifier >> 32),
-            EGL_NONE
-    };
-
-    EGLint *attrs = attrs_no_modifier;
-    if (modifier != DRM_FORMAT_MOD_INVALID)
-        attrs = attrs_with_modifier;
-
-    EGLImage image = eglCreateImageKHR(global_egl_display, EGL_NO_CONTEXT,
-                                       EGL_LINUX_DMA_BUF_EXT,
-                                       NULL, attrs);
-    if (image == NULL) {
-        logd("image is NULL")
-    }
-    checkGlError();
-    GLuint texture;
-    glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    checkGlError();
-    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    logd("renderer_create_image texture:%d", texture)
-    checkGlError();
-    return texture;
-}
-
-maybe_unused int renderer_get_format(__unused ScreenPtr screen, CARD32 *num_formats, CARD32 **formats){
-    PFNEGLQUERYDMABUFFORMATSEXTPROC eglQueryDmaBufFormatsEXT = NULL;
-    eglQueryDmaBufFormatsEXT = (PFNEGLQUERYDMABUFFORMATSEXTPROC)eglGetProcAddress("eglQueryDmaBufFormatsEXT");
-    if (!eglQueryDmaBufFormatsEXT) {
-        loge("eglQueryDmaBufFormatsEXT not supported.\n");
+int renderer_get_format(__unused ScreenPtr screen, CARD32 *num_formats, CARD32 **formats) {
+    if (!num_formats || !formats)
         return BadAlloc;
-    }
-    //TODO revert from steam
     *num_formats = 1;
     *formats = (CARD32 *)malloc(sizeof(CARD32));
+    if (!*formats)
+        return BadAlloc;
     (*formats)[0] = DRM_FORMAT_XRGB8888;
-//    EGLint max_formats = 64; //
-//    EGLint real_formats[max_formats];
-//    EGLint real_num_formats;
-//    if (global_ctx == EGL_NO_CONTEXT) {
-//        loge("egl_no_context")
-//    }
-//    if (eglMakeCurrent(global_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, global_ctx) !=
-//        EGL_TRUE) {
-//        loge("Xlorie: eglMakeCurrent failed.\n");
-//        eglCheckError(__LINE__);
-//    }
-//    if (eglQueryDmaBufFormatsEXT(global_egl_display, max_formats, real_formats, &real_num_formats)) {
-//        loge("Supported DMA-BUF formats:\n");
-//        *num_formats = real_num_formats;
-//        *formats = (CARD32 *)malloc(real_num_formats * sizeof(CARD32));
-//        for (int i = 0; i < real_num_formats; ++i) {
-//            loge("Format %d: 0x%x\n", i, real_formats[i]);
-//            (*formats)[i] = (CARD32)real_formats[i];
-//        }
-//    } else {
-//        *num_formats = 0;
-//        loge("Failed to query DMA-BUF formats.\n");
-//        return FALSE;
-//    }
     return TRUE;
 }
 
-maybe_unused int renderer_get_modifier(__unused ScreenPtr screen, __unused uint32_t format, uint32_t *num_modifiers, uint64_t **modifiers){
-    PFNEGLQUERYDMABUFMODIFIERSEXTPROC eglQueryDmaBufModifiersEXT = NULL;
-    eglQueryDmaBufModifiersEXT = (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
-    if (!eglQueryDmaBufModifiersEXT) {
-        loge("eglQueryDmaBufModifiersEXT not supported.\n");
+int renderer_get_modifier(__unused ScreenPtr screen, __unused uint32_t format,
+                          uint32_t *num_modifiers, uint64_t **modifiers) {
+    if (!num_modifiers || !modifiers)
         return FALSE;
-    }
-    if (global_ctx == EGL_NO_CONTEXT) {
-        logd("egl_no_context")
-    }
-    if (eglMakeCurrent(global_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, global_ctx) !=
-        EGL_TRUE) {
-        loge("Xlorie: eglMakeCurrent failed.\n");
-        eglCheckError(__LINE__);
-    }
-    *num_modifiers=0;
-    if (!eglQueryDmaBufModifiersEXT(global_egl_display, format, 0, NULL, NULL, num_modifiers)) {
-        loge("Failed to query the number of DMA-BUF modifiers for format 0x%x.\n", format);
+    *num_modifiers = 2;
+    *modifiers = (uint64_t *)malloc(2 * sizeof(uint64_t));
+    if (!*modifiers)
         return FALSE;
-    }
-    loge("query modifier num:%d", *num_modifiers)
-    if (*num_modifiers <= 0 )
-        return TRUE;
-    EGLBoolean * external_only = (EGLBoolean*)malloc(*num_modifiers * sizeof(EGLBoolean));
-    *modifiers = (EGLuint64KHR*) malloc(*num_modifiers * sizeof(EGLuint64KHR));
-    if (!external_only || !*modifiers) {
-        loge("alloc mods and external failed")
-        return FALSE;
-    }
-    if (!eglQueryDmaBufModifiersEXT(global_egl_display, format,
-                                    *num_modifiers,  *modifiers, external_only, num_modifiers)) {
-        loge("Failed to query DMA-BUF modifiers for format 0x%x.\n", format);
-        free(*modifiers);
-        free(external_only);
-        return FALSE;
-    }
-    free(external_only);
-    loge("success to query DMA-BUF modifiers gy for format 0x%x. %d \n", format,*num_modifiers);
+    (*modifiers)[0] = FDE_DRM_FORMAT_MOD_VIVANTE_SUPER_TILED;
+    (*modifiers)[1] = 0; /* DRM_FORMAT_MOD_LINEAR */
     return TRUE;
 }
 
-maybe_unused int renderer_release_window(JNIEnv *env, Window window){
-    loge("renderer_release_window window:%lx", window)
+int renderer_release_window(JNIEnv *env, Window window) {
+    (void)env;
+    logd("renderer_release_window window:%lx", (unsigned long)window);
     WindAttribute *attr = _surface_find_window(sfWraper, window);
     if (attr) {
-        bool has_context = eglGetCurrentContext() != EGL_NO_CONTEXT;
-        if (has_context) {
-            if (attr->texture_id) {
-                glDeleteTextures(1, &attr->texture_id);
-            }
-            if (attr->dri_texture_id) {
-                glDeleteTextures(1, &attr->dri_texture_id);
-            }
-        }
         attr->texture_id = 0;
         attr->dri_texture_id = 0;
         attr->tex_w = 0;
         attr->tex_h = 0;
-        attr->dirty = 1;
-        if (attr->sfc != EGL_NO_SURFACE) {
-            eglDestroySurface(global_egl_display, attr->sfc);
-            attr->sfc = EGL_NO_SURFACE;
+        attr->dirty = 0;
+        attr->dri_dirty = 0;
+        attr->dri_pWin = NULL;
+        attr->dri_width = attr->dri_height = 0;
+        attr->dri_stride = 0;
+        attr->dri_modifier = 0;
+        if (attr->dri_fd >= 0) {
+            close(attr->dri_fd);
+            attr->dri_fd = -1;
         }
         for (int i = 0; i < attr->widget_size; i++) {
             Widget *w = &attr->widgets[i];
-            if (has_context && w->texture_id) {
-                glDeleteTextures(1, &w->texture_id);
-            }
             w->texture_id = 0;
             w->tex_w = 0;
             w->tex_h = 0;
-            if (w->sfc != EGL_NO_SURFACE) {
-                eglDestroySurface(global_egl_display, w->sfc);
-                w->sfc = EGL_NO_SURFACE;
-            }
+            w->dirty = 0;
+            w->discard = 1;
+            if (w->window)
+                output_remove(w->window);
         }
+        output_remove_children(attr->window);
+        output_remove(attr->window);
         attr->discard = 1;
         return TRUE;
     }
     Widget *widget = _surface_find_widget(sfWraper, window);
     if (widget) {
-        bool has_context = eglGetCurrentContext() != EGL_NO_CONTEXT;
-        if (has_context && widget->texture_id) {
-            glDeleteTextures(1, &widget->texture_id);
-        }
         widget->texture_id = 0;
         widget->tex_w = 0;
         widget->tex_h = 0;
-        if (widget->sfc != EGL_NO_SURFACE) {
-            eglDestroySurface(global_egl_display, widget->sfc);
-            widget->sfc = EGL_NO_SURFACE;
-        }
+        widget->dirty = 0;
+        output_remove(window);
         widget->discard = 1;
         return TRUE;
     }
+    output_remove(window);
     return FALSE;
-//    }
 }
 
-
-typedef struct {
-    EGLImage egl_image;
-} LorieEGLPixPrivRec;
+/* Keep old symbol for out-of-tree users; the new renderer never needs EGL. */
+void renderer_message_func(renderer_message_func_type function) {
+    (void)function;
+}
